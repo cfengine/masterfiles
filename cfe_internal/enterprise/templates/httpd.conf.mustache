@@ -327,6 +327,16 @@ AddType    application/x-httpd-php-source php{{{vars.cfe_internal_hub_vars.php_v
   </IfModule>
 </Directory>
 
+<Directory "{{{vars.cfe_internal_hub_vars.docroot}}}/api/vendor">
+  Deny from all
+  AllowOverride None
+</Directory>
+
+<Directory "{{{vars.cfe_internal_hub_vars.docroot}}}/ldap/vendor">
+  Deny from all
+  AllowOverride None
+</Directory>
+
 <Directory "{{{vars.cfe_internal_hub_vars.docroot}}}/system">
   # Whats in here that got a specific deny?
   Deny from all
