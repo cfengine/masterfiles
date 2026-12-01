@@ -618,7 +618,7 @@ bundle common def
     enterprise_edition.(policy_server|am_policy_hub)::
       # Only enterprise hubs have Mission Portal
       "cfe_enterprise_mission_portal_apache_sslprotocol" -> { "ENT-10412" }
-        string => "all -SSLv2 -SSLv3 -TLSv1", # We disable some versions of SSL
+        string => "all -SSLv2 -SSLv3 -TLSv1 -TLSv1.1", # We disable some versions of SSL
         # as they are known to be insecure
         if => not(
           isvariable(
