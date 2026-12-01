@@ -520,7 +520,8 @@ bundle common def
         comment => "The SSL protocol versions that are allowed by Apache for Mission Portal";
 
       "cfe_enterprise_mission_portal_apache_sslciphersuite" -> { "ENT-11393" }
-        string => "HIGH",
+        # Mozilla intermediate profile, kept in sync by .github/workflows/sync_mozilla_ciphers.yml
+        string => "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305",
         if => not( isvariable( "default:def.cfe_enterprise_mission_portal_apache_sslciphersuite" ) ),
         comment => "The SSL cipher suites that are allowed by Apache for Mission Portal";
 
