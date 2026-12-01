@@ -169,17 +169,8 @@ LogLevel warn
   # choice of support ciphers
   #  SSLHonorCipherOrder On
 
-  # We expect that openssl is upgraded with each release and that the most
-  # recent openssl version possible will be used and that it defines ciphers
-  # considered HIGH appropriately. We use HIGH to get a good balance between
-  # browser compatibility and security. Use ~{{vars.sys.workdir}}/openssl ciphers
-  # -v HIGH~ to see what ciphers are considered HIGH security.
-
-  # SSLCipherSuite HIGH
-
-  # A more secure setting might be:
-  # SSLCipherSuite EECDH+AESGCM:EDH+AESGCM:AES256+EECDH:AES256+EDH
-
+  # Defaults to the Mozilla intermediate profile (forward secret AEAD ciphers),
+  # override with def.cfe_enterprise_mission_portal_apache_sslciphersuite.
   SSLCipherSuite {{{vars.def.cfe_enterprise_mission_portal_apache_sslciphersuite}}}
 
   # The SSL protocol versions allowed
