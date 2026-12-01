@@ -1,0 +1,55 @@
+name: Sync TLS ciphers with Mozilla
+
+# Keeps the default Mission Portal Apache cipher list in controls/def.cf in line
+# with Mozilla's intermediate profile (https://ssl-config.mozilla.org/).
+#
+# Scheduled runs act on the default branch: when Mozilla changes the list, they
+# update controls/def.cf and open a pull request, never pushing to the branch
+# itself. Later runs update that same pull request until it is merged.
+#
+# To check the list by hand: sh tests/sync_mozilla_ciphers.sh
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  sync:
+    if: github.repository == 'cfengine/masterfiles'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update the cipher list
+        id: update
+        run: |
+          version=$(sh tests/sync_mozilla_ciphers.sh --update)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "branch=mozilla-tls-${GITHUB_REF_NAME//\//-}" >> "$GITHUB_OUTPUT"
+
+      # If the list was already current there is nothing to commit and the
+      # action exits without opening anything.
+      - name: Open a pull request
+        uses: cfengine/create-pull-request@v7
+        with:
+          base: ${{ github.ref_name }}
+          branch: ${{ steps.update.outputs.branch }}
+          delete-branch: true
+          sign-commits: true
+          add-paths: controls/def.cf
+          commit-message: |
+            Updated default Mission Portal Apache ciphers to Mozilla intermediate guidelines ${{ steps.update.outputs.version }}
+
+            Opened automatically by .github/workflows/sync_mozilla_ciphers.yml.
+
+            Changelog: Title
+          title: Updated default Mission Portal Apache ciphers to Mozilla intermediate guidelines ${{ steps.update.outputs.version }}
+          body: |
+            Mozilla changed the cipher list of its intermediate profile, see https://ssl-config.mozilla.org/guidelines/${{ steps.update.outputs.version }}.json. This updates `def.cfe_enterprise_mission_portal_apache_sslciphersuite` in `controls/def.cf` to match.
+
+            Opened automatically by [.github/workflows/sync_mozilla_ciphers.yml](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/.github/workflows/sync_mozilla_ciphers.yml).
