@@ -51,6 +51,17 @@ log()
     echo "$(date) $*" >> "${LOGFILE}"
 }
 
+# A run that finds nothing logs nothing, so the log only grows when there is
+# something to look at. The mtime of STAMPFILE shows when the watchdog last ran.
+LOGGED_START=""
+log_start()
+{
+    if [ -z "${LOGGED_START}" ]; then
+        LOGGED_START=yes
+        log "Initiating watchdog $$"
+    fi
+}
+
 # Seconds since the epoch. Where date has no %s (AIX) fall back to awk, whose
 # srand() returns the previous seed, which srand() set to the current time.
 # Only a fallback: newer mawk seeds srand() with nanoseconds.
@@ -101,6 +112,7 @@ detected()
     _name="$1"
     _pids="$2"
     shift 2
+    log_start
     log "Detected ${_name}: $*"
     NOTES="${NOTES}- ${_name}: $*
 "
@@ -502,16 +514,16 @@ restart_daemons()
 ORIG_UMASK=$(umask)
 umask 077
 
-log "Initiating watchdog $$"
-
 # A pid in the pidfile only blocks this run if that process is still a
 # watchdog; after a reboot or a kill the pid may belong to something else.
 if [ -s "${PIDFILE}" ]; then
     _other="$(cat "${PIDFILE}")"
     if ps -p "${_other}" -o args 2> /dev/null | tail -n +2 | grep -F "${BINDIR}/watchdog" > /dev/null; then
+        log_start
         log "Aborting watchdog $$, watchdog ${_other} is still running"
         exit 1
     fi
+    log_start
     log "Ignoring stale pidfile for ${_other}"
 fi
 echo $$ > "${PIDFILE}"
@@ -582,7 +594,7 @@ ${_out}
 fi
 
 if [ -z "${DETECTED}" ]; then
-    log "Nothing detected"
+    :
 elif [ -z "$(printf '%s' "${SELECTED}" | tr -d ' ')" ]; then
     log "Detected${DETECTED}, no remediations configured"
 else
@@ -615,5 +627,5 @@ else
 fi
 
 mv -f "${STAMPFILE}.$$" "${STAMPFILE}"
-log "DONE watchdog $$"
+[ -n "${LOGGED_START}" ] && log "DONE watchdog $$"
 cleanup

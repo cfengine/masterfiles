@@ -30,7 +30,7 @@ When **enabled** the policy ensures that the watchdog script is present and run 
 
 When **disabled** the policy ensures that the cron job is not present. On AIX the entry is identified by the trailing string `# CFEngine watchdog`.
 
-The watchdog logs to `/var/cfengine/watchdog.log`. Note, this log file is **not** automatically rotated or purged.
+The watchdog logs to `/var/cfengine/watchdog.log`. A run that detects nothing writes nothing to the log, so the log only grows when there is something to look at; the modification time of `/var/cfengine/watchdog.stamp` shows when the watchdog last ran. Note, this log file is **not** automatically rotated or purged.
 
 ### Detections
 
@@ -128,7 +128,7 @@ Set `default:def.cfe_internal_core_watchdog_schedule` to change when cron runs t
 - cron.d: start cf-execd if not running (3.8.0)
 - AIX: initially introduced with check that cf-execd is running (3.13.0)
 - AIX: introduced checks for multiple instances of cf-execd, logged triggers of agent_expireafter, long running cf-agent processes, too many concurrent cf-agent processes and integrity issues identified by cf-check (3.15.0)
-- The AIX and Linux watchdog implementations were merged, with remediations configurable per detection. Low free space now skips the snapshot and proceeds with the rest of the remediation instead of aborting the run, and cores are only taken of the processes implicated by a detection instead of every CFEngine process. The cron schedule is configurable (3.30.0)
+- The AIX and Linux watchdog implementations were merged, with remediations configurable per detection. Low free space now skips the snapshot and proceeds with the rest of the remediation instead of aborting the run, and cores are only taken of the processes implicated by a detection instead of every CFEngine process. Runs that detect nothing are no longer logged and the cron schedule is configurable (3.30.0)
 
 ## Windows Watchdog
 
