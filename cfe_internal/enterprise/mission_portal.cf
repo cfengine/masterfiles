@@ -110,6 +110,14 @@ bundle agent cfe_internal_enterprise_mission_portal
           "default:cfengine_enterprise_mission_portal_debug_php_fpm"
         );
 
+      "debug_php_fpm_data"
+        comment => "Empty container when php-fpm debugging is not enabled, mergedata() fails if any of its arguments is not defined",
+        data => '{}',
+        unless => or(
+          "data:cfengine_enterprise_mission_portal_debug_php_fpm",
+          "default:cfengine_enterprise_mission_portal_debug_php_fpm"
+        );
+
       "php_fpm_state"
         data => mergedata(
           '{"vars": { "sys": { "workdir": "${default:sys.workdir}" } } }',
@@ -117,7 +125,7 @@ bundle agent cfe_internal_enterprise_mission_portal
           "max_children":"${php_fpm_www_pool_max_children}",
           "start_servers":"${php_fpm_www_pool_start_servers}",
           "min_spare_servers":"${php_fpm_www_pool_min_spare_servers}",
-          "max_spare_servers":"${php_fpm_www_pool_max_spare_servers}",
+          "max_spare_servers":"${php_fpm_www_pool_max_spare_servers}"
           }',
           "debug_php_fpm_data"
         );
