@@ -11,44 +11,112 @@ the watchdog will not be active.
 
 ```json
 {
-    "classes": {
-        "cfe_internal_core_watchdog_enabled": [ "aix::" ],
-        "cfe_internal_core_watchdog_disabled": [ "!cfe_internal_core_watchdog_enabled::" ]
-        }
+  "classes": {
+    "default:cfe_internal_core_watchdog_enabled": {
+      "class_expressions": [ "aix::" ]
+    },
+    "default:cfe_internal_core_watchdog_disabled": {
+      "class_expressions": [ "!cfe_internal_core_watchdog_enabled::" ]
+    }
+  }
 }
 ```
 
-## cron.d Watchdog
+## Linux and AIX watchdog
 
-The generic cron.d watchdog looks for a running `cf-execd` processes and starts one if not found.
+Linux (and other hosts with `/etc/cron.d` and `pgrep`) and AIX share one watchdog, a shell script rendered from `templates/watchdog.mustache` to `$(sys.bindir)/watchdog`.
 
-**History:**
+When **enabled** the policy ensures that the watchdog script is present and run every minute by cron: from `/etc/cron.d/cfengine_watchdog` on Linux, from root's crontab on AIX.
 
-- start cf-execd if not running (3.8.0)
-- restart if processes not resulting in updated logs (3.12.0)
-
-## AIX Watchdog
-
-The AIX watchdog is implemented as a shell script rendered via mustache template.
-
-When **enabled** the policy ensures that the watchdog script is available and executed via root's crontab.
-
-When **disabled** the policy ensures that the cron job as identified with a trailing string `# CFEngine watchdog` is not active.
+When **disabled** the policy ensures that the cron job is not present. On AIX the entry is identified by the trailing string `# CFEngine watchdog`.
 
 The watchdog logs to `/var/cfengine/watchdog.log`. Note, this log file is **not** automatically rotated or purged.
 
-The watchdog records observation artifacts to `/var/cfengine/watchdog-archives/.`.
+### Detections
 
-If there is less than 500MB of free space, the watchdog will clean up old archives, preserving the oldest and most recent collection.
+Each run the watchdog checks for these symptoms:
+
+| Detection                | Symptom                                                                                                                      |
+|--------------------------|------------------------------------------------------------------------------------------------------------------------------|
+| `cf_execd_not_running`   | `$(sys.bindir)/cf-execd` is executable but not running                                                                       |
+| `cf_execd_duplicate`     | More than 2 `cf-execd` processes are running (cf-execd forks a child to run cf-agent, and one for each "run agent now" request while it runs) |
+| `agent_timeout_logged`   | `cf-execd` logged that it terminated an unresponsive `cf-agent` (`agent_expireafter`) in `$(sys.workdir)/outputs` since the previous run |
+| `agent_runtime_exceeded` | A `cf-agent` process has been running longer than 300 seconds                                                                |
+| `agent_concurrency`      | More than 3 `cf-agent` processes are running at the same time                                                                |
+| `lmdb_integrity`         | `cf-check diagnose` reports problems with CFEngine's embedded LMDB databases in `$(sys.statedir)`, or does not finish within 5 minutes |
+
+Only processes running `$(sys.bindir)/cf-*` in the watchdog's own PID namespace count, so CFEngine running in containers on the host is neither detected nor acted on. Where `/proc` has no namespaces, such as on AIX, all of them count, as does a process whose namespace cannot be read. A process started through another path to the same binary, such as `cf-execd` run from `PATH`, counts too where `/proc/<pid>/exe` exists. If `ps -A` does not list the watchdog itself, the process checks are skipped and logged, rather than reporting `cf-execd` as not running.
+
+Every detection is logged. What happens next depends on the remediations configured for it.
+
+### Remediations
+
+| Remediation        | Action                                                                                                         |
+|--------------------|----------------------------------------------------------------------------------------------------------------|
+| `snapshot`         | Record processes, the `$(sys.workdir)` file list and the watchdog log in an archive for CFEngine Support        |
+| `snapshot_cores`   | Also take a core and backtrace of the processes implicated by the detection (`gencore`/`dbx` on AIX, `gcore`/`gdb` elsewhere) |
+| `snapshot_state`   | Also archive `state` and `outputs` before and after remediation, leaving out a hub's PostgreSQL data in `state/pg` |
+| `kill_long_agents` | Kill `cf-agent` processes running longer than the runtime threshold, checked again just before the kill        |
+| `stop_daemons`     | Stop CFEngine with the service manager (systemd, or the `cfengine3` init script)                               |
+| `kill_all`         | Kill every CFEngine process                                                                                    |
+| `purge_outputs`    | Delete `$(sys.workdir)/outputs/*`                                                                              |
+| `cf_check_repair`  | Run `cf-check repair`, which backs up CFEngine's embedded LMDB databases in `$(sys.statedir)` and removes the corrupt ones. It does not touch client data stored on an Enterprise hub (PostgreSQL) |
+| `purge_lmdb`       | Delete all of CFEngine's embedded LMDB databases in `$(sys.statedir)`. Client data stored on an Enterprise hub (PostgreSQL) is not affected |
+| `start_cf_execd`   | Start `cf-execd`: the `cf-execd` unit with systemd, clearing a failed state first (a masked unit is left alone), otherwise the binary directly |
+| `restart_daemons`  | Restart CFEngine, retrying up to 10 times, 10 seconds apart, until `cf-execd`, `cf-serverd` and `cf-monitord` run, clearing a failed state of the units first with systemd. After the last attempt CFEngine is left as it is, not stopped |
+
+When several detections fire in one run, their remediations are combined and each runs once, always in the order of the table above, whatever order they were listed in. This keeps a snapshot ahead of anything that destroys evidence, and stops ahead of repairs. `restart_daemons` makes `start_cf_execd` unnecessary, so only the restart runs when both are selected. `snapshot_cores` and `snapshot_state` imply `snapshot`.
+
+`snapshot_cores` only cores the processes behind the detections that selected it.
+
+- `cf_execd_duplicate`, `agent_timeout_logged`: the `cf-execd` processes
+- `agent_runtime_exceeded`: the `cf-agent` processes over the runtime threshold
+- `agent_concurrency`: all running `cf-agent` processes
+- `cf_execd_not_running`, `lmdb_integrity`: no cores, as no running process is implicated (their other remediations still run)
+
+Snapshots are written to `/var/cfengine/watchdog-archives/`. If that directory has less than 500MB free, the watchdog deletes old archives, keeping the oldest and the most recent. If there is still not enough space there or in `/tmp`, the run continues without a snapshot. Before 3.30.0 the run was aborted instead. Archives are readable by root only.
+
+Note that on hosts using systemd, `stop_daemons` and `restart_daemons` act on `cfengine3.service`, which on an Enterprise hub includes `cf-hub`, `cf-reactor`, PostgreSQL and Apache. Without `stop_daemons` before `kill_all`, systemd restarts killed daemons on its own about 10 seconds later.
+
+### Defaults
+
+On **Linux** only `cf_execd_not_running` has a remediation, `start_cf_execd`. Every other detection is logged only.
+
+On **AIX** every detection except `lmdb_integrity`, which is logged only, runs `snapshot_cores`, `snapshot_state`, `kill_all`, `purge_outputs`, `purge_lmdb` and `restart_daemons`.
+
+### Configuration
+
+Set `default:def.cfe_internal_core_watchdog_remediations` to change the remediations for one or more detections. It is merged over the defaults, so detections you leave out keep their default. An empty list means detect and log only. Unknown detections and remediations are reported and ignored, as is a value that is not an object.
+
+```json
+{
+  "variables": {
+    "default:def.cfe_internal_core_watchdog_remediations": {
+      "value": {
+        "agent_runtime_exceeded": [ "snapshot", "kill_long_agents" ],
+        "lmdb_integrity": [ "snapshot", "stop_daemons", "cf_check_repair", "restart_daemons" ]
+      }
+    },
+    "default:def.cfe_internal_core_watchdog_agent_runtime_max": {
+      "value": "600"
+    }
+  }
+}
+```
+
+The thresholds can be changed with these variables, which take integers without leading zeros:
+
+- `default:def.cfe_internal_core_watchdog_execd_procs_max`: `cf-execd` processes allowed before `cf_execd_duplicate` (default `2`). A hub that gets many "run agent now" requests may need more
+- `default:def.cfe_internal_core_watchdog_agent_runtime_max`: seconds a `cf-agent` may run before `agent_runtime_exceeded` (default `300`)
+- `default:def.cfe_internal_core_watchdog_agent_concurrency_max`: concurrent `cf-agent` processes allowed before `agent_concurrency` (default `3`)
+- `default:def.cfe_internal_core_watchdog_min_free_kb`: free space in KB required to write a snapshot (default `500000`)
 
 **History:**
 
-- Initially introduced with check that cf-execd is running (3.13.0)
-- Introduced check for multiple instances of cf-execd (3.15.0)
-- Introduced check for logged triggers of agent_expireafter (3.15.0)
-- Introduced check for long running cf-agent processes (3.15.0)
-- Introduced check for too many concurrent cf-agent processes (3.15.0)
-- Introduced check for integrity issues identified by cf-check (3.15.0)
+- cron.d: start cf-execd if not running (3.8.0)
+- AIX: initially introduced with check that cf-execd is running (3.13.0)
+- AIX: introduced checks for multiple instances of cf-execd, logged triggers of agent_expireafter, long running cf-agent processes, too many concurrent cf-agent processes and integrity issues identified by cf-check (3.15.0)
+- The AIX and Linux watchdog implementations were merged, with remediations configurable per detection. Low free space now skips the snapshot and proceeds with the rest of the remediation instead of aborting the run, and cores are only taken of the processes implicated by a detection instead of every CFEngine process (3.30.0)
 
 ## Windows Watchdog
 
@@ -63,17 +131,3 @@ The watchdog logs to `$(sys.workdir)/watchdog.log` (`C:\Program Files\Cfengine\w
 **History:**
 
 - Initially introduced with check to terminate any cf-agent processes that have been running for longer than 5 minutes. (3.17.0)
-
-### Symptoms of pathology
-
-The following conditions are included in the watchdog checks:
-
-- `/var/cfengine/bin/cf-execd` is running
-- `/var/cfengine/bin/cf-execd` is not running more than once
-- `cf-execd` has not timed out long-running (as defined by `agent_expireafter`), non-responsive `cf-agent` processes based on inspection of `$(sys.workdir)/outputs/.*`
-- `/var/cfengine/bin/cf-agent` processes currently running do not exceed 300 seconds of execution time
-- `/var/cfengine/bin/cf-agent` processes currently running do not exceed concurrency of 3
-- `cf-check` does not observe any critical integrity issues in embedded databases
-
-If the pathology threshold (default 0) is breached the watchdog collects observations about the environment into an archive which is intended for submission to CFEngine Support. After the archive has been prepared the watchdog terminates all CFEngine processes, purges outputs (`$(sys.workdir)/outputs/*`), local databases (`$(sys.statedir)/*.lmdb*`), and then the watchdog will try to re-start the CFEngine processes. The agent will try up to 10 times, with a delay of 10 seconds between each attempt to ensure that `cf-execd`, `cf-serverd`, and `cf-monitord` are all running.
-

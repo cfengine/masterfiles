@@ -1,3 +1,3 @@
 # This file is managed by CFEngine
-# If cf-execd is executable and if no process matching cf-execd can be found then restart cf-execd
-* * * * * root [ -x {{{vars.sys.cf_execd}}} ] && { {{{vars.paths.pgrep}}} cf-execd > /dev/null; if [ "$?" -eq 1 ]; then {{{vars.sys.cf_execd}}}; fi;}
+# Run the CFEngine watchdog every minute, see cfe_internal/core/watchdog/README.md
+* * * * * root [ -x {{{bindir}}}/watchdog ] && {{{bindir}}}/watchdog >/dev/null 2>&1
