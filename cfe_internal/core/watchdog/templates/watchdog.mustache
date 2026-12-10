@@ -25,6 +25,7 @@ OUTPUTS_DIR="${WORKDIR}/outputs"
 ARCHIVE_DIR="${WORKDIR}/watchdog-archives"
 PIDFILE="${WORKDIR}/watchdog.pid"
 STAMPFILE="${WORKDIR}/watchdog.stamp"
+LMDB_STAMPFILE="${WORKDIR}/watchdog.lmdb_checked"
 
 # cf-execd runs cf-agent from a forked cf-execd child (3.18.0+, ENT-6182), so
 # two cf-execd processes are normal while an agent is running.
@@ -32,6 +33,8 @@ EXECD_PROCS_MAX={{{execd_procs_max}}}
 AGENT_RUNTIME_MAX={{{agent_runtime_max}}}
 AGENT_CONCURRENCY_MAX={{{agent_concurrency_max}}}
 MIN_FREE_KB={{{min_free_kb}}}
+# Minutes between cf-check diagnose runs, 0 checks on every run
+LMDB_CHECK_INTERVAL={{{lmdb_check_interval}}}
 
 # Remediations to run for each detection. Empty means detect and log only.
 # They are read with eval in detected().
@@ -578,8 +581,16 @@ if [ -d "${OUTPUTS_DIR}" ]; then
     fi
 fi
 
-# cf-check found integrity problems in the local databases
-if [ -x "${BINDIR}/cf-check" ] && ls "${STATEDIR}"/*.lmdb > /dev/null 2>&1; then
+# cf-check found integrity problems in the local databases. Checked at most
+# every LMDB_CHECK_INTERVAL minutes, it reads every database.
+_now=$(epoch)
+_last=$(cat "${LMDB_STAMPFILE}" 2> /dev/null)
+case "${_last}" in
+    "" | *[!0-9]*) _last=0 ;;
+esac
+if [ $((_now - _last)) -ge $((LMDB_CHECK_INTERVAL * 60)) ] \
+    && [ -x "${BINDIR}/cf-check" ] && ls "${STATEDIR}"/*.lmdb > /dev/null 2>&1; then
+    echo "${_now}" > "${LMDB_STAMPFILE}"
     _out=$(bounded 300 "${BINDIR}/cf-check" diagnose "${STATEDIR}"/*.lmdb 2>&1)
     _rc=$?
     if [ "${_rc}" -eq 124 ]; then

@@ -43,7 +43,7 @@ Each run the watchdog checks for these symptoms:
 | `agent_timeout_logged`   | `cf-execd` logged that it terminated an unresponsive `cf-agent` (`agent_expireafter`) in `$(sys.workdir)/outputs` since the previous run |
 | `agent_runtime_exceeded` | A `cf-agent` process has been running longer than 300 seconds                                                                |
 | `agent_concurrency`      | More than 3 `cf-agent` processes are running at the same time                                                                |
-| `lmdb_integrity`         | `cf-check diagnose` reports problems with CFEngine's embedded LMDB databases in `$(sys.statedir)`, or does not finish within 5 minutes |
+| `lmdb_integrity`         | `cf-check diagnose` reports problems with CFEngine's embedded LMDB databases in `$(sys.statedir)`, or does not finish within 5 minutes; checked at most every 60 minutes |
 
 Only processes running `$(sys.bindir)/cf-*` in the watchdog's own PID namespace count, so CFEngine running in containers on the host is neither detected nor acted on. Where `/proc` has no namespaces, such as on AIX, all of them count, as does a process whose namespace cannot be read. A process started through another path to the same binary, such as `cf-execd` run from `PATH`, counts too where `/proc/<pid>/exe` exists. If `ps -A` does not list the watchdog itself, the process checks are skipped and logged, rather than reporting `cf-execd` as not running.
 
@@ -110,6 +110,7 @@ The thresholds can be changed with these variables, which take integers without 
 - `default:def.cfe_internal_core_watchdog_agent_runtime_max`: seconds a `cf-agent` may run before `agent_runtime_exceeded` (default `300`)
 - `default:def.cfe_internal_core_watchdog_agent_concurrency_max`: concurrent `cf-agent` processes allowed before `agent_concurrency` (default `3`)
 - `default:def.cfe_internal_core_watchdog_min_free_kb`: free space in KB required to write a snapshot (default `500000`)
+- `default:def.cfe_internal_core_watchdog_lmdb_check_interval`: minutes between `cf-check diagnose` runs for `lmdb_integrity`, as it reads every database, which is costly on a busy hub. `0` checks on every run (default `60`)
 
 Set `default:def.cfe_internal_core_watchdog_schedule` to change when cron runs the watchdog. It takes the five cron time fields (default `* * * * *`). AIX cron does not understand step values such as `*/5`, use a list such as `0,5,10,15,20,25,30,35,40,45,50,55` there. A value that is not five fields, or on AIX has step values, is ignored with a warning.
 
@@ -118,6 +119,9 @@ Set `default:def.cfe_internal_core_watchdog_schedule` to change when cron runs t
   "variables": {
     "default:def.cfe_internal_core_watchdog_schedule": {
       "value": "*/5 * * * *"
+    },
+    "default:def.cfe_internal_core_watchdog_lmdb_check_interval": {
+      "value": "1440"
     }
   }
 }
@@ -128,7 +132,7 @@ Set `default:def.cfe_internal_core_watchdog_schedule` to change when cron runs t
 - cron.d: start cf-execd if not running (3.8.0)
 - AIX: initially introduced with check that cf-execd is running (3.13.0)
 - AIX: introduced checks for multiple instances of cf-execd, logged triggers of agent_expireafter, long running cf-agent processes, too many concurrent cf-agent processes and integrity issues identified by cf-check (3.15.0)
-- The AIX and Linux watchdog implementations were merged, with remediations configurable per detection. Low free space now skips the snapshot and proceeds with the rest of the remediation instead of aborting the run, and cores are only taken of the processes implicated by a detection instead of every CFEngine process. Runs that detect nothing are no longer logged and the cron schedule is configurable (3.30.0)
+- The AIX and Linux watchdog implementations were merged, with remediations configurable per detection. Low free space now skips the snapshot and proceeds with the rest of the remediation instead of aborting the run, and cores are only taken of the processes implicated by a detection instead of every CFEngine process. Runs that detect nothing are no longer logged, the cron schedule is configurable and `cf-check diagnose` runs at most every 60 minutes by default (3.30.0)
 
 ## Windows Watchdog
 

@@ -420,6 +420,17 @@ bundle agent cfe_internal_core_watchdog_script
           "0|[1-9][0-9]*", "$(def.cfe_internal_core_watchdog_min_free_kb)"
         );
 
+      # cf-check diagnose reads every database, which is costly on a busy hub,
+      # so it runs at most this often (minutes, 0 means every watchdog run).
+      "_lmdb_check_interval" string => "60";
+
+      "_lmdb_check_interval"
+        string => "$(def.cfe_internal_core_watchdog_lmdb_check_interval)",
+        if => regcmp(
+          "0|[1-9][0-9]*",
+          "$(def.cfe_internal_core_watchdog_lmdb_check_interval)"
+        );
+
       "_template_data"
         data => mergedata(
           '{ "workdir": "$(sys.workdir)",
@@ -429,7 +440,8 @@ bundle agent cfe_internal_core_watchdog_script
              "execd_procs_max": "$(_execd_procs_max)",
              "agent_runtime_max": "$(_agent_runtime_max)",
              "agent_concurrency_max": "$(_agent_concurrency_max)",
-             "min_free_kb": "$(_min_free_kb)" }',
+             "min_free_kb": "$(_min_free_kb)",
+             "lmdb_check_interval": "$(_lmdb_check_interval)" }',
           '{ "remediations": _remediate }'
         );
 
