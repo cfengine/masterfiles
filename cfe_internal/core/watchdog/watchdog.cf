@@ -10,8 +10,35 @@ bundle agent cfe_internal_core_watchdog(state)
   vars:
     "_logfile" string => "$(sys.workdir)/watchdog.log";
 
+    # When cron runs the watchdog, the five cron time fields. AIX cron does not
+    # understand step values like */5, use lists like 0,5,10,... there.
+    "_schedule_regex" string => "[0-9*,/-]+( +[0-9*,/-]+){4}";
+
+    aix::
+      "_schedule_regex" string => "[0-9*,-]+( +[0-9*,-]+){4}";
+
+    any::
+      "_schedule" string => "* * * * *";
+
+      "_schedule"
+        string => "$(def.cfe_internal_core_watchdog_schedule)",
+        if => regcmp(
+          "$(_schedule_regex)", "$(def.cfe_internal_core_watchdog_schedule)"
+        );
+
   classes:
     "invalid_state" not => regcmp("(enabled|disabled)", "$(state)");
+
+    "_invalid_schedule"
+      expression => and(
+        isvariable("default:def.cfe_internal_core_watchdog_schedule"),
+        not(
+          regcmp(
+            "$(_schedule_regex)", "$(def.cfe_internal_core_watchdog_schedule)"
+          )
+        )
+      );
+
     "have_cron_d" expression => isdir("/etc/cron.d");
 
     "use_cfe_internal_core_watchdog_cron_d"
@@ -40,6 +67,10 @@ bundle agent cfe_internal_core_watchdog(state)
 
       "DEBUG $(this.bundle): Invalid state '$(state)' only enabled|disabled allowed"
         if => "invalid_state";
+
+    _invalid_schedule::
+      "WARNING $(this.bundle): Ignoring default:def.cfe_internal_core_watchdog_schedule '$(def.cfe_internal_core_watchdog_schedule)', it is not five cron time fields$(with)"
+        with => ifelse("aix", " without step values such as */5", "");
 
     !(use_cfe_internal_core_watchdog_cron_d|use_cfe_internal_core_watchdog_aix|use_cfe_internal_core_watchdog_windows)::
       "WARNING $(this.bundle): Currently only supports /etc/cron.d on systems that have pgrep in the the stdlib paths bundle, AIX and Windows hosts.";
@@ -172,8 +203,8 @@ bundle agent cfe_internal_core_watchdog_aix(state)
       # NOTE The text `# CFEngine watchdog` is used to locate the specific entry in cron when disabling
       "$(my_statedir)/root-crontab"
         create => "true",
-        edit_line => lines_present(
-          "* * * * * $(sys.bindir)/watchdog >/dev/null 2>&1 # CFEngine watchdog"
+        edit_line => cfe_internal_core_watchdog_crontab_entry(
+          "$(cfe_internal_core_watchdog._schedule) $(sys.bindir)/watchdog >/dev/null 2>&1 # CFEngine watchdog"
         ),
         classes => results("bundle", "root_crontab"),
         depends_on => { "aix_crontab_get_state" };
@@ -197,9 +228,21 @@ bundle agent cfe_internal_core_watchdog_aix(state)
       "/usr/bin/crontab $(my_statedir)/root-crontab";
 }
 
+bundle edit_line cfe_internal_core_watchdog_crontab_entry(entry)
+# @brief Make `entry` the only crontab line ending in `# CFEngine watchdog`, so
+# a changed schedule replaces the previous entry instead of adding another
+# @param entry The complete crontab line
+{
+  delete_lines:
+    "(?!\Q$(entry)\E$).*# CFEngine watchdog";
+
+  insert_lines:
+    "$(entry)";
+}
+
 bundle agent cfe_internal_core_watchdog_cron_d(state)
-# @brief Use a cron job installed in /etc/cron.d to run the watchdog script
-# every minute.
+# @brief Use a cron job installed in /etc/cron.d to run the watchdog script on
+# the configured schedule.
 # @param state (enabled|disabled) The state to keep the watchdog configuration
 # in. Enabled manages the cron job, disabled removes it.
 {
@@ -223,7 +266,8 @@ bundle agent cfe_internal_core_watchdog_cron_d(state)
         edit_template => "$(template)",
         handle => "cfe_internal_core_watchdog_enable_cron_d_file_content",
         template_method => "mustache",
-        template_data => '{ "bindir": "$(sys.bindir)" }';
+        template_data => '{ "bindir": "$(sys.bindir)",
+                            "schedule": "$(cfe_internal_core_watchdog._schedule)" }';
 
     disabled::
       "$(cron_d_watchdog)" delete => tidy;

@@ -26,7 +26,7 @@ the watchdog will not be active.
 
 Linux (and other hosts with `/etc/cron.d` and `pgrep`) and AIX share one watchdog, a shell script rendered from `templates/watchdog.mustache` to `$(sys.bindir)/watchdog`.
 
-When **enabled** the policy ensures that the watchdog script is present and run every minute by cron: from `/etc/cron.d/cfengine_watchdog` on Linux, from root's crontab on AIX.
+When **enabled** the policy ensures that the watchdog script is present and run by cron, every minute by default: from `/etc/cron.d/cfengine_watchdog` on Linux, from root's crontab on AIX.
 
 When **disabled** the policy ensures that the cron job is not present. On AIX the entry is identified by the trailing string `# CFEngine watchdog`.
 
@@ -111,12 +111,24 @@ The thresholds can be changed with these variables, which take integers without 
 - `default:def.cfe_internal_core_watchdog_agent_concurrency_max`: concurrent `cf-agent` processes allowed before `agent_concurrency` (default `3`)
 - `default:def.cfe_internal_core_watchdog_min_free_kb`: free space in KB required to write a snapshot (default `500000`)
 
+Set `default:def.cfe_internal_core_watchdog_schedule` to change when cron runs the watchdog. It takes the five cron time fields (default `* * * * *`). AIX cron does not understand step values such as `*/5`, use a list such as `0,5,10,15,20,25,30,35,40,45,50,55` there. A value that is not five fields, or on AIX has step values, is ignored with a warning.
+
+```json
+{
+  "variables": {
+    "default:def.cfe_internal_core_watchdog_schedule": {
+      "value": "*/5 * * * *"
+    }
+  }
+}
+```
+
 **History:**
 
 - cron.d: start cf-execd if not running (3.8.0)
 - AIX: initially introduced with check that cf-execd is running (3.13.0)
 - AIX: introduced checks for multiple instances of cf-execd, logged triggers of agent_expireafter, long running cf-agent processes, too many concurrent cf-agent processes and integrity issues identified by cf-check (3.15.0)
-- The AIX and Linux watchdog implementations were merged, with remediations configurable per detection. Low free space now skips the snapshot and proceeds with the rest of the remediation instead of aborting the run, and cores are only taken of the processes implicated by a detection instead of every CFEngine process (3.30.0)
+- The AIX and Linux watchdog implementations were merged, with remediations configurable per detection. Low free space now skips the snapshot and proceeds with the rest of the remediation instead of aborting the run, and cores are only taken of the processes implicated by a detection instead of every CFEngine process. The cron schedule is configurable (3.30.0)
 
 ## Windows Watchdog
 
