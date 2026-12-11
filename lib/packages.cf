@@ -303,7 +303,9 @@ bundle common debian_knowledge
   vars:
     # Debian default package architecture, see https://wiki.debian.org/Multiarch/Tuples
     "default_arch"
-      string => ifelse("x86_64", "amd64", "i386", "i386", $(sys.arch));
+      string => ifelse(
+        "x86_64", "amd64", "i386", "i386", "aarch64", "arm64", $(sys.arch)
+      );
 
     "apt_prefix"
       string => "/usr/bin/env DEBIAN_FRONTEND=noninteractive LC_ALL=C PATH=/bin:/sbin:/usr/bin:/usr/sbin";
