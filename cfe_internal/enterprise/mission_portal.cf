@@ -83,30 +83,98 @@ bundle agent cfe_internal_enterprise_mission_portal
 
       "php_fpm_pid_file" string => "$(sys.workdir)/httpd/php-fpm.pid";
 
-      "php_fpm_www_pool_max_children"
-        string => ifelse(
+      # The pool sizes are rendered unescaped into php-fpm.conf, so a value set
+      # from Augments or CMDB is only used if it is a positive integer,
+      # otherwise the calculated value is used and a warning is reported.
+      # The invalid markers are variables, not classes, to match how the other
+      # values are validated (see def.cf and cfe_internal_hub_vars).
+      "_php_fpm_www_pool_size_regex" -> { "ENT-15037" }
+        string => "[1-9][0-9]*";
+
+      "_php_fpm_www_pool_max_children_invalid" -> { "ENT-15037" }
+        string => "true",
+        if => and(
           isvariable("default:def.php_fpm_www_pool_max_children"),
+          not(
+            regcmp(
+              "$(_php_fpm_www_pool_size_regex)",
+              "$(default:def.php_fpm_www_pool_max_children)"
+            )
+          )
+        );
+
+      "_php_fpm_www_pool_start_servers_invalid" -> { "ENT-15037" }
+        string => "true",
+        if => and(
+          isvariable("default:def.php_fpm_www_pool_start_servers"),
+          not(
+            regcmp(
+              "$(_php_fpm_www_pool_size_regex)",
+              "$(default:def.php_fpm_www_pool_start_servers)"
+            )
+          )
+        );
+
+      "_php_fpm_www_pool_min_spare_servers_invalid" -> { "ENT-15037" }
+        string => "true",
+        if => and(
+          isvariable("default:def.php_fpm_www_pool_min_spare_servers"),
+          not(
+            regcmp(
+              "$(_php_fpm_www_pool_size_regex)",
+              "$(default:def.php_fpm_www_pool_min_spare_servers)"
+            )
+          )
+        );
+
+      "_php_fpm_www_pool_max_spare_servers_invalid" -> { "ENT-15037" }
+        string => "true",
+        if => and(
+          isvariable("default:def.php_fpm_www_pool_max_spare_servers"),
+          not(
+            regcmp(
+              "$(_php_fpm_www_pool_size_regex)",
+              "$(default:def.php_fpm_www_pool_max_spare_servers)"
+            )
+          )
+        );
+
+      "php_fpm_www_pool_max_children" -> { "ENT-15037" }
+        string => ifelse(
+          and(
+            isvariable("default:def.php_fpm_www_pool_max_children"),
+            not(isvariable("_php_fpm_www_pool_max_children_invalid"))
+          ),
           "$(default:def.php_fpm_www_pool_max_children)",
           "${php_fpm_www_pool_max_children_calculated}"
         );
 
-      "php_fpm_www_pool_start_servers"
+      "php_fpm_www_pool_start_servers" -> { "ENT-15037" }
         string => ifelse(
-          isvariable("default:def.php_fpm_www_pool_start_servers"),
+          and(
+            isvariable("default:def.php_fpm_www_pool_start_servers"),
+            not(isvariable("_php_fpm_www_pool_start_servers_invalid"))
+          ),
           "$(default:def.php_fpm_www_pool_start_servers)",
           "$(php_fpm_www_pool_start_servers_calculated)"
         );
 
-      "php_fpm_www_pool_min_spare_servers"
+      "php_fpm_www_pool_min_spare_servers" -> { "ENT-15037" }
         string => ifelse(
-          isvariable("default:def.php_fpm_www_pool_min_spare_servers"),
+          and(
+            isvariable("default:def.php_fpm_www_pool_min_spare_servers"),
+            not(isvariable("_php_fpm_www_pool_min_spare_servers_invalid"))
+          ),
           "$(default:def.php_fpm_www_pool_min_spare_servers)",
           "$(php_fpm_www_pool_min_spare_servers_calculated)"
         );
 
-      "php_fpm_www_pool_max_spare_servers"
+      "php_fpm_www_pool_max_spare_servers" -> { "ENT-15037" }
         string => ifelse(
-          isvariable("default:def.php_fpm_www_pool_max_spare_servers"),
+          and(
+            isvariable("default:def.php_fpm_www_pool_max_spare_servers"),
+            not(isvariable("_php_fpm_www_pool_max_spare_servers_invalid"))
+          ),
           "$(default:def.php_fpm_www_pool_max_spare_servers)",
           "$(php_fpm_www_pool_max_spare_servers_calculated)"
         );
@@ -162,18 +230,79 @@ bundle agent cfe_internal_enterprise_mission_portal
         comment => "The php-fpm binary must be executable for the cf-php-fpm service to start.";
 
   reports:
-    DEBUG::
+    # Values from Augments or CMDB that are rendered unescaped into httpd.conf
+    # or php-fpm.conf are validated where they are defined, see ENT-15037.
+    # The rejected value is not printed, as it may contain newlines.
+    policy_server.enterprise_edition::
+      "WARNING $(this.bundle): Ignoring invalid value for default:def.cfe_enterprise_mission_portal_apache_sslprotocol, using the default" -> {
+          "ENT-15037"
+        }
+        if => isvariable(
+          "default:def._cfe_enterprise_mission_portal_apache_sslprotocol_invalid"
+        );
+
+      "WARNING $(this.bundle): Ignoring invalid value for default:def.cfe_enterprise_mission_portal_apache_sslciphersuite, using the default" -> {
+          "ENT-15037"
+        }
+        if => isvariable(
+          "default:def._cfe_enterprise_mission_portal_apache_sslciphersuite_invalid"
+        );
+
+      "WARNING $(this.bundle): Ignoring invalid value for default:cfe_internal_hub_vars.http_port, using the default" -> {
+          "ENT-15037"
+        }
+        if => isvariable("default:cfe_internal_hub_vars._http_port_invalid");
+
+      "WARNING $(this.bundle): Ignoring invalid value for default:cfe_internal_hub_vars.https_port, using the default" -> {
+          "ENT-15037"
+        }
+        if => isvariable("default:cfe_internal_hub_vars._https_port_invalid");
+
+    policy_server.enterprise_edition.mission_portal_http2_enabled::
+      "WARNING $(this.bundle): Ignoring invalid value for default:def.php_fpm_www_pool_max_children, using the calculated value" -> {
+          "ENT-15037"
+        }
+        if => isvariable("_php_fpm_www_pool_max_children_invalid");
+
+      "WARNING $(this.bundle): Ignoring invalid value for default:def.php_fpm_www_pool_start_servers, using the calculated value" -> {
+          "ENT-15037"
+        }
+        if => isvariable("_php_fpm_www_pool_start_servers_invalid");
+
+      "WARNING $(this.bundle): Ignoring invalid value for default:def.php_fpm_www_pool_min_spare_servers, using the calculated value" -> {
+          "ENT-15037"
+        }
+        if => isvariable("_php_fpm_www_pool_min_spare_servers_invalid");
+
+      "WARNING $(this.bundle): Ignoring invalid value for default:def.php_fpm_www_pool_max_spare_servers, using the calculated value" -> {
+          "ENT-15037"
+        }
+        if => isvariable("_php_fpm_www_pool_max_spare_servers_invalid");
+
+    DEBUG.policy_server.enterprise_edition.mission_portal_http2_enabled::
       "Using variable default:def.php_fpm_www_pool_max_children: ${default:def.php_fpm_www_pool_max_children} instead of built-in default"
-        if => isvariable("default:def.php_fpm_www_pool_max_children");
+        if => and(
+          isvariable("default:def.php_fpm_www_pool_max_children"),
+          not(isvariable("_php_fpm_www_pool_max_children_invalid"))
+        );
 
       "Using variable default:def.php_fpm_www_pool_start_servers: ${default:def.php_fpm_www_pool_start_servers} instead of built-in default"
-        if => isvariable("default:def.php_fpm_www_pool_start_servers");
+        if => and(
+          isvariable("default:def.php_fpm_www_pool_start_servers"),
+          not(isvariable("_php_fpm_www_pool_start_servers_invalid"))
+        );
 
       "Using variable default:def.php_fpm_www_pool_min_spare_servers: ${default:def.php_fpm_www_pool_min_spare_servers} instead of built-in default"
-        if => isvariable("default:def.php_fpm_www_pool_min_spare_servers");
+        if => and(
+          isvariable("default:def.php_fpm_www_pool_min_spare_servers"),
+          not(isvariable("_php_fpm_www_pool_min_spare_servers_invalid"))
+        );
 
       "Using variable default:def.php_fpm_www_pool_max_spare_servers: ${default:def.php_fpm_www_pool_max_spare_servers} instead of built-in default"
-        if => isvariable("default:def.php_fpm_www_pool_max_spare_servers");
+        if => and(
+          isvariable("default:def.php_fpm_www_pool_max_spare_servers"),
+          not(isvariable("_php_fpm_www_pool_max_spare_servers_invalid"))
+        );
 
   methods:
     policy_server::

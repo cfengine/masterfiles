@@ -623,23 +623,94 @@ bundle common def
 
     enterprise_edition.(policy_server|am_policy_hub)::
       # Only enterprise hubs have Mission Portal
-      "cfe_enterprise_mission_portal_apache_sslprotocol" -> { "ENT-10412" }
+      # The SSL protocol and cipher suite values are rendered unescaped into
+      # httpd.conf, so a value set from Augments or CMDB is only used if it
+      # matches a strict pattern, otherwise the default is used and a warning
+      # is reported (cfe_internal_enterprise_mission_portal). A value with a
+      # newline could otherwise inject arbitrary Apache directives.
+      #
+      # The underscore prefixed variables are internal and not meant to be set
+      # from Augments or CMDB. The patterns are always set here, so they can
+      # not be changed. The invalid markers are variables, not classes,
+      # because they must be evaluated before the value is replaced by the
+      # default below, and in a common bundle all vars promises are evaluated
+      # before classes promises in each pass.
+      "_cfe_enterprise_mission_portal_apache_sslprotocol_regex" -> {
+          "ENT-15037"
+        }
+        # Apache SSLProtocol keywords are case insensitive
+        string => "(?i)[+-]?(all|SSLv2|SSLv3|TLSv1(\.[0-3])?)( +[+-]?(all|SSLv2|SSLv3|TLSv1(\.[0-3])?))*";
+
+      "_cfe_enterprise_mission_portal_apache_sslciphersuite_regex" -> {
+          "ENT-15037"
+        }
+        string => "[A-Za-z0-9_.:+!@=, -]+";
+
+      "_cfe_enterprise_mission_portal_apache_sslprotocol_invalid" -> {
+          "ENT-15037"
+        }
+        string => "true",
+        if => and(
+          isvariable(
+            "default:def.cfe_enterprise_mission_portal_apache_sslprotocol"
+          ),
+          not(
+            regcmp(
+              "$(_cfe_enterprise_mission_portal_apache_sslprotocol_regex)",
+              "$(default:def.cfe_enterprise_mission_portal_apache_sslprotocol)"
+            )
+          )
+        ),
+        comment => "Set when the value from Augments or CMDB is rejected, so that the default is used and a warning is reported";
+
+      "_cfe_enterprise_mission_portal_apache_sslciphersuite_invalid" -> {
+          "ENT-15037"
+        }
+        string => "true",
+        if => and(
+          isvariable(
+            "default:def.cfe_enterprise_mission_portal_apache_sslciphersuite"
+          ),
+          not(
+            regcmp(
+              "$(_cfe_enterprise_mission_portal_apache_sslciphersuite_regex)",
+              "$(default:def.cfe_enterprise_mission_portal_apache_sslciphersuite)"
+            )
+          )
+        ),
+        comment => "Set when the value from Augments or CMDB is rejected, so that the default is used and a warning is reported";
+
+      "cfe_enterprise_mission_portal_apache_sslprotocol" -> {
+          "ENT-10412", "ENT-15037"
+        }
         string => "all -SSLv2 -SSLv3 -TLSv1 -TLSv1.1",
         # We disable some versions of SSL
         # as they are known to be insecure
-        if => not(
+        if => or(
+          not(
+            isvariable(
+              "default:def.cfe_enterprise_mission_portal_apache_sslprotocol"
+            )
+          ),
           isvariable(
-            "default:def.cfe_enterprise_mission_portal_apache_sslprotocol"
+            "default:def._cfe_enterprise_mission_portal_apache_sslprotocol_invalid"
           )
         ),
         comment => "The SSL protocol versions that are allowed by Apache for Mission Portal";
 
-      "cfe_enterprise_mission_portal_apache_sslciphersuite" -> { "ENT-11393" }
+      "cfe_enterprise_mission_portal_apache_sslciphersuite" -> {
+          "ENT-11393", "ENT-15037"
+        }
         # Mozilla intermediate profile, kept in sync by .github/workflows/sync_mozilla_ciphers.yml
         string => "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305",
-        if => not(
+        if => or(
+          not(
+            isvariable(
+              "default:def.cfe_enterprise_mission_portal_apache_sslciphersuite"
+            )
+          ),
           isvariable(
-            "default:def.cfe_enterprise_mission_portal_apache_sslciphersuite"
+            "default:def._cfe_enterprise_mission_portal_apache_sslciphersuite_invalid"
           )
         ),
         comment => "The SSL cipher suites that are allowed by Apache for Mission Portal";
