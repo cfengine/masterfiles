@@ -2133,13 +2133,13 @@ For example:
 
 ### Configure Enterprise Mission Portal Apache SSLCipherSuite
 
-This directive can be used to control which SSL Ciphers will be accepted. The value defaults to `HIGH` but can be overridden as shown in the example below.
+This directive can be used to control which SSL Ciphers will be accepted. The value defaults to the [Mozilla intermediate](https://ssl-config.mozilla.org/) cipher list (forward secret AEAD ciphers only) but can be overridden as shown in the example below.
 
 ```json
 {
   "variables": {
     "default:def.cfe_enterprise_mission_portal_apache_sslciphersuite": {
-      "value": "EECDH+AESGCM:EDH+AESGCM:AES256+EECDH:AES256+EDH"
+      "value": "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384"
     }
   }
 }
