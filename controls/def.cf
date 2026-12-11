@@ -646,6 +646,45 @@ bundle common def
         }
         string => "[A-Za-z0-9_.:+!@=, -]+";
 
+      # A list or data container can not be checked with regcmp(), since
+      # promises referencing it as a scalar are skipped, so anything that is
+      # not a string is rejected separately.
+      "_cfe_enterprise_mission_portal_apache_sslprotocol_invalid" -> {
+          "ENT-15037"
+        }
+        string => "true",
+        if => and(
+          isvariable(
+            "default:def.cfe_enterprise_mission_portal_apache_sslprotocol"
+          ),
+          not(
+            strcmp(
+              type(
+                "default:def.cfe_enterprise_mission_portal_apache_sslprotocol"
+              ),
+              "string"
+            )
+          )
+        );
+
+      "_cfe_enterprise_mission_portal_apache_sslciphersuite_invalid" -> {
+          "ENT-15037"
+        }
+        string => "true",
+        if => and(
+          isvariable(
+            "default:def.cfe_enterprise_mission_portal_apache_sslciphersuite"
+          ),
+          not(
+            strcmp(
+              type(
+                "default:def.cfe_enterprise_mission_portal_apache_sslciphersuite"
+              ),
+              "string"
+            )
+          )
+        );
+
       "_cfe_enterprise_mission_portal_apache_sslprotocol_invalid" -> {
           "ENT-15037"
         }

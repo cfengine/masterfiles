@@ -1,0 +1,23 @@
+{
+  "classes": {
+    "enterprise_edition": ["any"],
+    "policy_server": ["any"],
+    "mission_portal_http2_enabled": ["any"]
+  },
+  "variables": {
+    "default:def.cfe_enterprise_mission_portal_apache_sslprotocol": {
+      "value": "TLSv1.2\nInclude /tmp/ENT-15037.conf"
+    },
+    "default:def.cfe_enterprise_mission_portal_apache_sslciphersuite": {
+      "value": { "a": { "b": "HIGH" } }
+    },
+    "default:cfe_internal_hub_vars.http_port": { "value": "0" },
+    "default:cfe_internal_hub_vars.https_port": { "value": "8443" },
+    "default:cfe_internal_hub_vars.SSLCACertificateFile": {
+      "value": "/x\"\nInclude /tmp/ENT-15037.conf\n#"
+    },
+    "default:def.php_fpm_www_pool_max_children": { "value": ["1"] },
+    "default:def.php_fpm_www_pool_start_servers": { "value": "5\npm = static" },
+    "default:def.php_fpm_www_pool_min_spare_servers": { "value": "3" }
+  }
+}

@@ -91,6 +91,51 @@ bundle agent cfe_internal_enterprise_mission_portal
       "_php_fpm_www_pool_size_regex" -> { "ENT-15037" }
         string => "[1-9][0-9]*";
 
+      # A list or data container can not be checked with regcmp(), since
+      # promises referencing it as a scalar are skipped, so anything that is
+      # not a string is rejected separately.
+      "_php_fpm_www_pool_max_children_invalid" -> { "ENT-15037" }
+        string => "true",
+        if => and(
+          isvariable("default:def.php_fpm_www_pool_max_children"),
+          not(
+            strcmp(type("default:def.php_fpm_www_pool_max_children"), "string")
+          )
+        );
+
+      "_php_fpm_www_pool_start_servers_invalid" -> { "ENT-15037" }
+        string => "true",
+        if => and(
+          isvariable("default:def.php_fpm_www_pool_start_servers"),
+          not(
+            strcmp(
+              type("default:def.php_fpm_www_pool_start_servers"), "string"
+            )
+          )
+        );
+
+      "_php_fpm_www_pool_min_spare_servers_invalid" -> { "ENT-15037" }
+        string => "true",
+        if => and(
+          isvariable("default:def.php_fpm_www_pool_min_spare_servers"),
+          not(
+            strcmp(
+              type("default:def.php_fpm_www_pool_min_spare_servers"), "string"
+            )
+          )
+        );
+
+      "_php_fpm_www_pool_max_spare_servers_invalid" -> { "ENT-15037" }
+        string => "true",
+        if => and(
+          isvariable("default:def.php_fpm_www_pool_max_spare_servers"),
+          not(
+            strcmp(
+              type("default:def.php_fpm_www_pool_max_spare_servers"), "string"
+            )
+          )
+        );
+
       "_php_fpm_www_pool_max_children_invalid" -> { "ENT-15037" }
         string => "true",
         if => and(
@@ -257,6 +302,13 @@ bundle agent cfe_internal_enterprise_mission_portal
           "ENT-15037"
         }
         if => isvariable("default:cfe_internal_hub_vars._https_port_invalid");
+
+      "WARNING $(this.bundle): Ignoring invalid value for default:cfe_internal_hub_vars.SSLCACertificateFile, leaving out SSLCACertificateFile" -> {
+          "ENT-15037"
+        }
+        if => isvariable(
+          "default:cfe_internal_hub_vars._SSLCACertificateFile_invalid"
+        );
 
     policy_server.enterprise_edition.mission_portal_http2_enabled::
       "WARNING $(this.bundle): Ignoring invalid value for default:def.php_fpm_www_pool_max_children, using the calculated value" -> {
