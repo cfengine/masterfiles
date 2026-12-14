@@ -1,0 +1,76 @@
+# Tests that values set from Augments which are rendered unescaped into
+# httpd.conf and php-fpm.conf are only used when they are valid scalars
+# (ENT-15037). Invalid strings and lists or data containers must fall back to
+# the default, or for SSLCACertificateFile leave the directive out, while
+# valid values are kept.
+body common control
+{
+  inputs => { "../../default.sub.cf" };
+  bundlesequence => { default("$(this.promise_filename)") };
+  version => "1.0";
+}
+
+#######################################################
+bundle agent test
+{
+  vars:
+    "files_to_copy"
+      slist => {
+        "cfe_internal",
+        "controls",
+        "inventory",
+        "lib",
+        "promises.cf",
+        "services",
+      };
+
+  files:
+    "$(sys.inputdir)/." create => "true";
+
+    "$(sys.inputdir)/$(files_to_copy)"
+      copy_from => dcs_sync(
+        "$(this.promise_dirname)/../../../../$(files_to_copy)"
+      ),
+      perms => m(600),
+      depth_search => recurse("inf");
+
+  methods:
+    ""
+      usebundle => file_copy(
+        "$(this.promise_filename).json", "$(sys.inputdir)/def.json"
+      );
+}
+
+#######################################################
+bundle agent check
+{
+  vars:
+    # Only keep the lines of interest, the full output is too large for the
+    # lookahead regular expression below.
+    "command"
+      string => "$(sys.cf_promises) --show-vars --show-classes -f $(sys.inputdir)/promises.cf 2>/dev/null | awk '{print $1 \"=\" $2}' | grep -E 'invalid|sslprotocol|sslciphersuite|_port=|min_spare_servers=|SSLCACertificateFile'";
+
+    "hub" string => "default:cfe_internal_hub_vars";
+    "mp" string => "default:cfe_internal_enterprise_mission_portal";
+
+  methods:
+    ""
+      usebundle => dcs_passif_output(
+        "(?msx)
+         (?=.*^default:def\._cfe_enterprise_mission_portal_apache_sslprotocol_invalid=true$)
+         (?=.*^default:def\.cfe_enterprise_mission_portal_apache_sslprotocol=all$)
+         (?=.*^default:def\._cfe_enterprise_mission_portal_apache_sslciphersuite_invalid=true$)
+         (?=.*^default:def\.cfe_enterprise_mission_portal_apache_sslciphersuite=ECDHE-)
+         (?=.*^$(hub)\._http_port_invalid=true$)
+         (?=.*^$(hub)\.http_port=80$)
+         (?=.*^$(hub)\.https_port=8443$)
+         (?=.*^$(hub)\._SSLCACertificateFile_invalid=true$)
+         (?=.*^$(mp)\._php_fpm_www_pool_max_children_invalid=true$)
+         (?=.*^$(mp)\._php_fpm_www_pool_start_servers_invalid=true$)
+         (?=.*^$(mp)\.php_fpm_www_pool_min_spare_servers=3$)
+         .*",
+        "(?ms).*^($(hub)\._https_port_invalid|$(mp)\._php_fpm_www_pool_min_spare_servers_invalid|cfe_enterprise_have_SSLCACertificateFile_defined)=.*",
+        $(command),
+        $(this.promise_filename)
+      );
+}
