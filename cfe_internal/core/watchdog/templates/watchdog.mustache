@@ -230,14 +230,43 @@ free_kb()
     df -Pk "$1" | tail -n 1 | awk '{print $4}'
 }
 
+# Size in KB of what workdir_tar archives.
+workdir_kb()
+{
+    (
+        cd "${WORKDIR}" || exit 1
+        set -- outputs
+        for _f in state/*; do
+            [ "${_f}" = state/pg ] || set -- "$@" "${_f}"
+        done
+        du -sk "$@" 2> /dev/null | awk '{s += $1} END {print s + 0}'
+    )
+}
+
+# Resident size in KB of a process, roughly what its core takes. The virtual
+# size would overstate it many times (malloc arenas, the LMDB maps), so the
+# space is checked again once the core is written.
+process_kb()
+{
+    ps -p "$1" -o rss 2> /dev/null | tail -n +2 | awk '{print $1 + 0}'
+}
+
+# True when ARCHIVE_DIR keeps MIN_FREE_KB free after writing $1 KB more.
+# Compared in awk, the shell may only have 32-bit integers (AIX).
+room_for()
+{
+    [ -n "$(free_kb "${ARCHIVE_DIR}" | awk -v need="$1" -v min="${MIN_FREE_KB}" '$1 - need >= min')" ]
+}
+
+# Snapshots are put together next to the archives rather than in /tmp, which
+# may be a small tmpfs (the default on Debian 13) and would hold cores in RAM.
 make_snapshot_dir()
 {
-    _tmp="${TMPDIR:-/tmp}"
     if command -v mktemp > /dev/null 2>&1; then
-        mktemp -d "${_tmp}/cfengine-watchdog.XXXXXX"
+        mktemp -d "${ARCHIVE_DIR}/.snapshot.XXXXXX"
     else
         if [ -r /dev/urandom ]; then _rnd=/dev/urandom; else _rnd=/dev/random; fi
-        _dir="${_tmp}/cfengine-watchdog.$(od -An -N7 -tx1 "${_rnd}" | tr -d ' \t\n')"
+        _dir="${ARCHIVE_DIR}/.snapshot.$(od -An -N7 -tx1 "${_rnd}" | tr -d ' \t\n')"
         mkdir -m 700 "${_dir}" && echo "${_dir}"
     fi
 }
@@ -293,6 +322,11 @@ dump_core()
         note "No gencore or gcore available, no core taken for ${_pid} ${_exe}"
         return
     fi
+    if ! room_for 0; then
+        rm -f "${_core}" "${_core}.bt"
+        note "Core of ${_pid} ${_exe} took free space in ${ARCHIVE_DIR} below ${MIN_FREE_KB}KB, removed"
+        return
+    fi
     echo "- [[./$(basename "${_core}")][core of ${_pid} ${_exe}]], [[./$(basename "${_core}").bt][backtrace]]" >> "${SNAPSHOT_DIR}/README.org"
 }
 
@@ -324,8 +358,12 @@ snapshot_begin()
     echo "- [[./watchdog.log.tail][Last 200 lines of the watchdog log]]" >> "${_report}"
 
     if selected snapshot_state; then
-        workdir_tar "${SNAPSHOT_DIR}/workdir-before-remediation.tar"
-        echo "- [[./workdir-before-remediation.tar][=state= and =outputs= before remediation]]" >> "${_report}"
+        if room_for "$(workdir_kb)"; then
+            workdir_tar "${SNAPSHOT_DIR}/workdir-before-remediation.tar"
+            echo "- [[./workdir-before-remediation.tar][=state= and =outputs= before remediation]]" >> "${_report}"
+        else
+            note "Not enough space in ${ARCHIVE_DIR} to keep ${MIN_FREE_KB}KB free, state before remediation not archived"
+        fi
     fi
 
     if selected snapshot_cores; then
@@ -334,8 +372,12 @@ snapshot_begin()
         fi
         for _pid in ${CORE_PIDS}; do
             _exe=$(ps -p "${_pid}" -o args 2> /dev/null | tail -n +2 | awk '{print $1}')
-            if [ -n "${_exe}" ]; then
+            if [ -z "${_exe}" ]; then
+                continue
+            elif room_for "$(process_kb "${_pid}")"; then
                 dump_core "${_pid}" "${_exe}"
+            else
+                note "Not enough space in ${ARCHIVE_DIR} to keep ${MIN_FREE_KB}KB free, no core taken of ${_pid} ${_exe}"
             fi
         done
     fi
@@ -346,17 +388,37 @@ snapshot_finish()
 {
     [ -n "${SNAPSHOT_DIR}" ] || return
     if selected snapshot_state; then
-        workdir_tar "${SNAPSHOT_DIR}/workdir-after-remediation.tar"
-        echo "- [[./workdir-after-remediation.tar][=state= and =outputs= after remediation]]" >> "${SNAPSHOT_DIR}/README.org"
+        if room_for "$(workdir_kb)"; then
+            workdir_tar "${SNAPSHOT_DIR}/workdir-after-remediation.tar"
+            echo "- [[./workdir-after-remediation.tar][=state= and =outputs= after remediation]]" >> "${SNAPSHOT_DIR}/README.org"
+        else
+            note "Not enough space in ${ARCHIVE_DIR} to keep ${MIN_FREE_KB}KB free, state after remediation not archived"
+        fi
     fi
     cp "$0" "${SNAPSHOT_DIR}/watchdog"
     echo "- [[./watchdog][=watchdog=]] - the watchdog that generated this report" >> "${SNAPSHOT_DIR}/README.org"
 
     _archive="${ARCHIVE_DIR}/$(date +%Y-%m-%d)_$(epoch).tar.gz"
-    if tar -c -f - -C "${SNAPSHOT_DIR}" . | gzip > "${_archive}"; then
-        log "Snapshot stored in ${_archive}"
+    # The archive is at most the size of the snapshot (uncompressed)
+    _size=$(du -sk "${SNAPSHOT_DIR}" | awk '{print $1}')
+    if ! room_for "${_size}"; then
+        log "Not enough space in ${ARCHIVE_DIR} for the ${_size}KB snapshot while keeping ${MIN_FREE_KB}KB free, snapshot dropped"
     else
-        log "Failed to store snapshot in ${_archive}"
+        # Written under another name and renamed when complete, so a failed
+        # write never leaves a truncated archive that pruning would keep.
+        _partial="${_archive}.partial"
+        _tarfailed="${SNAPSHOT_DIR}.tarfailed"
+        {
+            tar -c -f - -C "${SNAPSHOT_DIR}" . || : > "${_tarfailed}"
+        } | gzip > "${_partial}"
+        _gzip_rc=$?
+        if [ "${_gzip_rc}" -eq 0 ] && [ ! -e "${_tarfailed}" ] && mv "${_partial}" "${_archive}"; then
+            log "Snapshot stored in ${_archive}"
+        else
+            rm -f "${_partial}"
+            log "Failed to store snapshot in ${_archive}"
+        fi
+        rm -f "${_tarfailed}"
     fi
     rm -rf "${SNAPSHOT_DIR}"
     SNAPSHOT_DIR=""
@@ -368,6 +430,8 @@ snapshot_space_ok()
 {
     mkdir -p "${ARCHIVE_DIR}"
     chmod 700 "${ARCHIVE_DIR}"
+    # Left behind by a watchdog that was killed with SIGKILL
+    rm -rf "${ARCHIVE_DIR}"/.snapshot.* "${ARCHIVE_DIR}"/*.partial
     if [ "$(free_kb "${ARCHIVE_DIR}")" -lt "${MIN_FREE_KB}" ]; then
         log "${ARCHIVE_DIR} has less than ${MIN_FREE_KB}KB free, pruning archives"
         # Archive names start with the date, so glob order is age order
@@ -385,11 +449,6 @@ snapshot_space_ok()
             log "${ARCHIVE_DIR} still has less than ${MIN_FREE_KB}KB free"
             return 1
         fi
-    fi
-    # Checked second, in case it shares a filesystem with the archives
-    if [ "$(free_kb "${TMPDIR:-/tmp}")" -lt "${MIN_FREE_KB}" ]; then
-        log "${TMPDIR:-/tmp} has less than ${MIN_FREE_KB}KB free"
-        return 1
     fi
     return 0
 }

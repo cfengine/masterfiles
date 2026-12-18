@@ -74,7 +74,7 @@ When several detections fire in one run, their remediations are combined and eac
 - `agent_concurrency`: all running `cf-agent` processes
 - `cf_execd_not_running`, `lmdb_integrity`: no cores, as no running process is implicated (their other remediations still run)
 
-Snapshots are written to `/var/cfengine/watchdog-archives/`. If that directory has less than 500MB free, the watchdog deletes old archives, keeping the oldest and the most recent. If there is still not enough space there or in `/tmp`, the run continues without a snapshot. Before 3.30.0 the run was aborted instead. Archives are readable by root only.
+Snapshots are written to `/var/cfengine/watchdog-archives/`. If that directory has less than 500MB free, the watchdog deletes old archives, keeping the oldest and the most recent. If there is still not enough space, the run continues without a snapshot. Snapshots are put together in that directory too, not in `/tmp`, which may be a small tmpfs, and space is checked again before each core (against the resident size of the process, and again once the core is written, removing it if it took too much), each `state` archive (against the size of `state` and `outputs`) and the final archive, so a snapshot never takes the directory below 500MB free; what does not fit is left out, or the whole snapshot is dropped. Before 3.30.0 the run was aborted instead. Archives are readable by root only.
 
 Note that on hosts using systemd, `stop_daemons` and `restart_daemons` act on `cfengine3.service`, which on an Enterprise hub includes `cf-hub`, `cf-reactor`, PostgreSQL and Apache. Without `stop_daemons` before `kill_all`, systemd restarts killed daemons on its own about 10 seconds later.
 
