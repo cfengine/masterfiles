@@ -120,7 +120,7 @@ LogLevel warn
 <IfModule log_config_module>
     LogFormat "%h %l %u %t \"%r\" %>s %b \"%{Referer}i\" \"%{User-Agent}i\"" combined
     LogFormat "%h %l %u %t \"%r\" %>s %b" common
-    LogFormat "%h %l %{username}n %t \"%r\" %>s %b" common_with_apache_notes_username
+    LogFormat "%h %l %{username}n %t \"%r\" %>s %b %D" common_with_apache_notes_username
 
     <IfModule logio_module>
       LogFormat "%h %l %u %t \"%r\" %>s %b \"%{Referer}i\" \"%{User-Agent}i\" %I %O" combinedio
@@ -187,7 +187,7 @@ LogLevel warn
     ServerName {{{vars.sys.fqhost}}}:{{{vars.cfe_internal_hub_vars.https_port}}}
     # ServerAdmin root@localhost
     ErrorLog "{{{vars.cfe_internal_hub_vars.error_log}}}"
-    LogFormat "%h %l %{username}n %t \"%r\" %>s %b"
+    LogFormat "%h %l %{username}n %t \"%r\" %>s %b %D"
     TransferLog "{{{vars.cfe_internal_hub_vars.access_log}}}"
 
     SSLEngine on
