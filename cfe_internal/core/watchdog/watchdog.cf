@@ -10,8 +10,35 @@ bundle agent cfe_internal_core_watchdog(state)
   vars:
     "_logfile" string => "$(sys.workdir)/watchdog.log";
 
+    # When cron runs the watchdog, the five cron time fields. AIX cron does not
+    # understand step values like */5, use lists like 0,5,10,... there.
+    "_schedule_regex" string => "[0-9*,/-]+( +[0-9*,/-]+){4}";
+
+    aix::
+      "_schedule_regex" string => "[0-9*,-]+( +[0-9*,-]+){4}";
+
+    any::
+      "_schedule" string => "* * * * *";
+
+      "_schedule"
+        string => "$(def.cfe_internal_core_watchdog_schedule)",
+        if => regcmp(
+          "$(_schedule_regex)", "$(def.cfe_internal_core_watchdog_schedule)"
+        );
+
   classes:
     "invalid_state" not => regcmp("(enabled|disabled)", "$(state)");
+
+    "_invalid_schedule"
+      expression => and(
+        isvariable("default:def.cfe_internal_core_watchdog_schedule"),
+        not(
+          regcmp(
+            "$(_schedule_regex)", "$(def.cfe_internal_core_watchdog_schedule)"
+          )
+        )
+      );
+
     "have_cron_d" expression => isdir("/etc/cron.d");
 
     "use_cfe_internal_core_watchdog_cron_d"
@@ -40,6 +67,10 @@ bundle agent cfe_internal_core_watchdog(state)
 
       "DEBUG $(this.bundle): Invalid state '$(state)' only enabled|disabled allowed"
         if => "invalid_state";
+
+    _invalid_schedule::
+      "WARNING $(this.bundle): Ignoring default:def.cfe_internal_core_watchdog_schedule '$(def.cfe_internal_core_watchdog_schedule)', it is not five cron time fields$(with)"
+        with => ifelse("aix", " without step values such as */5", "");
 
     !(use_cfe_internal_core_watchdog_cron_d|use_cfe_internal_core_watchdog_aix|use_cfe_internal_core_watchdog_windows)::
       "WARNING $(this.bundle): Currently only supports /etc/cron.d on systems that have pgrep in the the stdlib paths bundle, AIX and Windows hosts.";
@@ -167,21 +198,13 @@ bundle agent cfe_internal_core_watchdog_aix(state)
       # with proper signaling.
       "$(my_statedir)/." create => "true";
 
-      # The watchdog script takes care of detecting conditions and launching
-      # necessary components.
-      "$(sys.bindir)/watchdog"
-        create => "true",
-        template_method => "mustache",
-        perms => mog("700", "root", "system"),
-        edit_template => "$(this.promise_dirname)/templates/watchdog.mustache";
-
       # When enabled we make sure there is a cron entry to execute the watchdog
       # script.
       # NOTE The text `# CFEngine watchdog` is used to locate the specific entry in cron when disabling
       "$(my_statedir)/root-crontab"
         create => "true",
-        edit_line => lines_present(
-          "* * * * * $(sys.bindir)/watchdog >/dev/null 2>&1 # CFEngine watchdog"
+        edit_line => cfe_internal_core_watchdog_crontab_entry(
+          "$(cfe_internal_core_watchdog._schedule) $(sys.bindir)/watchdog >/dev/null 2>&1 # CFEngine watchdog"
         ),
         classes => results("bundle", "root_crontab"),
         depends_on => { "aix_crontab_get_state" };
@@ -192,6 +215,12 @@ bundle agent cfe_internal_core_watchdog_aix(state)
         classes => results("bundle", "root_crontab"),
         depends_on => { "aix_crontab_get_state" };
 
+  methods:
+    enabled::
+      # The watchdog script takes care of detecting conditions and running the
+      # remediations configured for them.
+      "Watchdog script" usebundle => cfe_internal_core_watchdog_script;
+
   commands:
     root_crontab_repaired::
       # We use crontab to load the desired entries so that crond will be
@@ -199,9 +228,21 @@ bundle agent cfe_internal_core_watchdog_aix(state)
       "/usr/bin/crontab $(my_statedir)/root-crontab";
 }
 
+bundle edit_line cfe_internal_core_watchdog_crontab_entry(entry)
+# @brief Make `entry` the only crontab line ending in `# CFEngine watchdog`, so
+# a changed schedule replaces the previous entry instead of adding another
+# @param entry The complete crontab line
+{
+  delete_lines:
+    "(?!\Q$(entry)\E$).*# CFEngine watchdog";
+
+  insert_lines:
+    "$(entry)";
+}
+
 bundle agent cfe_internal_core_watchdog_cron_d(state)
-# @brief Use a cron job installed in /etc/cron.d to watch and make sure that
-# cf-execd is always running.
+# @brief Use a cron job installed in /etc/cron.d to run the watchdog script on
+# the configured schedule.
 # @param state (enabled|disabled) The state to keep the watchdog configuration
 # in. Enabled manages the cron job, disabled removes it.
 {
@@ -224,8 +265,206 @@ bundle agent cfe_internal_core_watchdog_cron_d(state)
       "$(cron_d_watchdog)"
         edit_template => "$(template)",
         handle => "cfe_internal_core_watchdog_enable_cron_d_file_content",
-        template_method => "mustache";
+        template_method => "mustache",
+        template_data => '{ "bindir": "$(sys.bindir)",
+                            "schedule": "$(cfe_internal_core_watchdog._schedule)" }';
 
     disabled::
       "$(cron_d_watchdog)" delete => tidy;
+
+  methods:
+    enabled::
+      "Watchdog script" usebundle => cfe_internal_core_watchdog_script;
+}
+
+bundle agent cfe_internal_core_watchdog_script
+# @brief Render the watchdog script used on AIX and cron.d hosts
+#
+# Each detection runs the remediations listed for it in
+# `default:def.cfe_internal_core_watchdog_remediations`, merged over the platform
+# defaults below. An empty list means detect and log only. See README.md.
+{
+  vars:
+    any::
+      "_detections"
+        slist => {
+          "cf_execd_not_running",
+          "cf_execd_duplicate",
+          "agent_timeout_logged",
+          "agent_runtime_exceeded",
+          "agent_concurrency",
+          "lmdb_integrity",
+        };
+
+      "_remediations"
+        slist => {
+          "snapshot",
+          "snapshot_cores",
+          "snapshot_state",
+          "kill_long_agents",
+          "stop_daemons",
+          "kill_all",
+          "purge_outputs",
+          "cf_check_repair",
+          "purge_lmdb",
+          "start_cf_execd",
+          "restart_daemons",
+        };
+
+    aix::
+      # Keep the behavior the AIX watchdog has always had: any detection except
+      # lmdb_integrity, which is only logged, collects a full snapshot, kills
+      # CFEngine, purges outputs and databases and restarts it.
+      "_aix_full"
+        slist => {
+          "snapshot_cores",
+          "snapshot_state",
+          "kill_all",
+          "purge_outputs",
+          "purge_lmdb",
+          "restart_daemons",
+        };
+
+      "_default"
+        data => mergedata(
+          '{ "cf_execd_not_running": _aix_full,
+             "cf_execd_duplicate": _aix_full,
+             "agent_timeout_logged": _aix_full,
+             "agent_runtime_exceeded": _aix_full,
+             "agent_concurrency": _aix_full,
+             "lmdb_integrity": [] }'
+        );
+
+    !aix::
+      # Only start cf-execd when it is missing, as the cron.d watchdog always
+      # has. Everything else is detected and logged.
+      "_default"
+        data => '{ "cf_execd_not_running": [ "start_cf_execd" ],
+                   "cf_execd_duplicate": [],
+                   "agent_timeout_logged": [],
+                   "agent_runtime_exceeded": [],
+                   "agent_concurrency": [],
+                   "lmdb_integrity": [] }';
+
+    any::
+      # Only an object can be merged over the defaults, anything else is
+      # reported and the defaults are used
+      "_remediations_type"
+        string => type(
+          "default:def.cfe_internal_core_watchdog_remediations", "true"
+        );
+
+      "_configured"
+        data => mergedata(
+          "_default", "default:def.cfe_internal_core_watchdog_remediations"
+        ),
+        if => strcmp("data object", "$(_remediations_type)");
+
+      "_configured"
+        data => mergedata("_default"),
+        unless => strcmp("data object", "$(_remediations_type)");
+
+      "_configured_detections" slist => getindices("_configured");
+
+      "_unknown_detections"
+        slist => difference("_configured_detections", "_detections");
+
+      "_listed_$(_detections)"
+        slist => getvalues("_configured[$(_detections)]");
+
+      "_unknown_remediations_$(_detections)"
+        slist => difference("_listed_$(_detections)", "_remediations");
+
+      "_known_remediations_$(_detections)"
+        slist => intersection("_listed_$(_detections)", "_remediations");
+
+      "_remediate[$(_detections)]"
+        string => join(" ", "_known_remediations_$(_detections)");
+
+      # Thresholds, overridable from augments with integers (no leading zeros,
+      # the shell would read them as octal). Passed to the template as strings,
+      # JSON numbers wrap above 2147483647.
+      "_agent_runtime_max" string => "300";
+
+      "_agent_runtime_max"
+        string => "$(def.cfe_internal_core_watchdog_agent_runtime_max)",
+        if => regcmp(
+          "0|[1-9][0-9]*",
+          "$(def.cfe_internal_core_watchdog_agent_runtime_max)"
+        );
+
+      # cf-execd and the child running cf-agent. Each "run agent now" request
+      # (runagent.socket) adds a child while it runs, so busy hubs may need more.
+      "_execd_procs_max" string => "2";
+
+      "_execd_procs_max"
+        string => "$(def.cfe_internal_core_watchdog_execd_procs_max)",
+        if => regcmp(
+          "0|[1-9][0-9]*", "$(def.cfe_internal_core_watchdog_execd_procs_max)"
+        );
+
+      "_agent_concurrency_max" string => "3";
+
+      "_agent_concurrency_max"
+        string => "$(def.cfe_internal_core_watchdog_agent_concurrency_max)",
+        if => regcmp(
+          "0|[1-9][0-9]*",
+          "$(def.cfe_internal_core_watchdog_agent_concurrency_max)"
+        );
+
+      "_min_free_kb" string => "500000";
+
+      "_min_free_kb"
+        string => "$(def.cfe_internal_core_watchdog_min_free_kb)",
+        if => regcmp(
+          "0|[1-9][0-9]*", "$(def.cfe_internal_core_watchdog_min_free_kb)"
+        );
+
+      # cf-check diagnose reads every database, which is costly on a busy hub,
+      # so it runs at most this often (minutes, 0 means every watchdog run).
+      "_lmdb_check_interval" string => "60";
+
+      "_lmdb_check_interval"
+        string => "$(def.cfe_internal_core_watchdog_lmdb_check_interval)",
+        if => regcmp(
+          "0|[1-9][0-9]*",
+          "$(def.cfe_internal_core_watchdog_lmdb_check_interval)"
+        );
+
+      "_template_data"
+        data => mergedata(
+          '{ "workdir": "$(sys.workdir)",
+             "bindir": "$(sys.bindir)",
+             "statedir": "$(sys.statedir)",
+             "logfile": "$(sys.workdir)/watchdog.log",
+             "execd_procs_max": "$(_execd_procs_max)",
+             "agent_runtime_max": "$(_agent_runtime_max)",
+             "agent_concurrency_max": "$(_agent_concurrency_max)",
+             "min_free_kb": "$(_min_free_kb)",
+             "lmdb_check_interval": "$(_lmdb_check_interval)" }',
+          '{ "remediations": _remediate }'
+        );
+
+  files:
+    any::
+      "$(sys.bindir)/watchdog"
+        create => "true",
+        template_method => "mustache",
+        edit_template => "$(this.promise_dirname)/templates/watchdog.mustache",
+        template_data => @(_template_data),
+        perms => mo("700", "root");
+
+  reports:
+    any::
+      "WARNING $(this.bundle): default:def.cfe_internal_core_watchdog_remediations is a $(_remediations_type), not an object of detection: [ remediations ], ignoring it"
+        if => and(
+          isvariable("default:def.cfe_internal_core_watchdog_remediations"),
+          not(strcmp("data object", "$(_remediations_type)"))
+        );
+
+      "WARNING $(this.bundle): Unknown watchdog detection '$(_unknown_detections)' in default:def.cfe_internal_core_watchdog_remediations, ignoring it. Known detections: $(with)"
+        with => join(", ", "_detections");
+
+      "WARNING $(this.bundle): Unknown watchdog remediation '$(_unknown_remediations_$(_detections))' for '$(_detections)' in default:def.cfe_internal_core_watchdog_remediations, ignoring it. Known remediations: $(with)"
+        with => join(", ", "_remediations");
 }
