@@ -1201,28 +1201,36 @@ bundle agent cfe_autorun_inventory_dmidecode
     windows.powershell::
       "dmi[bios-vendor]"
         string => $(bios_array[1]),
+        if => "bios_match",
         meta => { "inventory", "attribute_name=BIOS vendor" };
 
       "dmi[system-serial-number]"
         string => $(bios_array[2]),
+        if => "bios_match",
         meta => { "inventory", "attribute_name=System serial number" };
 
       "dmi[bios-version]"
         string => $(bios_array[3]),
+        if => "bios_match",
         meta => { "inventory", "attribute_name=BIOS version" };
 
       "dmi[system-version]"
         string => $(bios_array[4]),
+        if => "bios_match",
         meta => { "inventory", "attribute_name=System version" };
 
-      "dmi[processor-version]" string => $(processor_array[1]);
+      "dmi[processor-version]"
+        string => $(processor_array[1]),
+        if => "processor_match";
 
       "split_pscomputername"
         slist => string_split($(system_array[1]), "PSComputerName\s.*", 2),
+        if => "system_match",
         comment => "Work around weird appearance of PSComputerName into System manufacturer";
 
       "dmi[system-manufacturer]"
         string => nth(split_pscomputername, 0),
+        if => "system_match",
         meta => { "inventory", "attribute_name=System manufacturer" };
 
   classes:
@@ -1231,7 +1239,7 @@ bundle agent cfe_autorun_inventory_dmidecode
     windows.powershell::
       "bios_match"
         expression => regextract(
-          ".*Manufacturer\s+:\s([a-zA-Z0-9 ]+)\n.*SerialNumber\W+([a-zA-Z0-9 ]+).*SMBIOSBIOSVersion\W+([a-zA-Z0-9 ]+).*Version\W+([a-zA-Z0-9 -]+)",
+          "^Manufacturer[ \t]*:[ \t]*([^\r\n]*).*^SerialNumber[ \t]*:[ \t]*([^\r\n]*).*^SMBIOSBIOSVersion[ \t]*:[ \t]*([^\r\n]*).*^Version[ \t]*:[ \t]*([^\r\n]*)",
           execresult(
             "gwmi -query 'SELECT SMBIOSBIOSVersion, Manufacturer, SerialNumber, Version FROM WIN32_BIOS'",
             "powershell"
