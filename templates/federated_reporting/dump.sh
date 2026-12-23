@@ -51,7 +51,7 @@ function awk_filters() {
 
 failed=0
 ts="$(date -Iseconds)"  # ISO 8601 format that doesn't have spaces in it
-in_progress_file="$CFE_FR_DUMP_DIR/$CFE_FR_FEEDER_$ts.sql.$CFE_FR_COMPRESSOR_EXT.dumping"
+in_progress_file="$CFE_FR_DUMP_DIR/${CFE_FR_FEEDER}_${ts}_$$.sql.$CFE_FR_COMPRESSOR_EXT.dumping"
 
 log "Dumping tables: $CFE_FR_TABLES"
 {
