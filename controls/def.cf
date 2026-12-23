@@ -777,6 +777,8 @@ bundle common def
         slist => {
           "$(sys.workdir)/cf3.$(sys.uqhost).runlog",
           "$(sys.workdir)/promise_summary.log",
+          # Written by the external watchdog when enabled, see cfe_internal/core/watchdog
+          "$(sys.workdir)/watchdog.log",
         };
 
       "enterprise_log_files"

@@ -1,337 +1,701 @@
-#!/usr/bin/sh
+#!/bin/sh
+# REMEDIATE_* are only read through eval
+# shellcheck disable=SC2034
+# This file is managed by CFEngine, manual edits will be reverted.
+#
+# CFEngine watchdog. Run from cron every minute, outside of CFEngine, so that
+# it keeps working when cf-execd or cf-agent are not. It looks for symptoms
+# that CFEngine has degraded into a state it cannot recover from on its own
+# and runs the remediations configured for each symptom it detects.
+#
+# Remediations always run in this order, no matter which detection selected
+# them or the order they were listed in:
+#
+#   snapshot, kill_long_agents, stop_daemons, kill_all, purge_outputs,
+#   cf_check_repair, purge_lmdb, start_cf_execd | restart_daemons
+#
+# snapshot_cores and snapshot_state add to snapshot and imply it. snapshot_cores
+# only cores the processes implicated by the detections that selected it.
 
-# Watchdog events are logged here.
-PIDFILE="/var/cfengine/watchdog.pid"
-trap cleanup SIGHUP SIGINT SIGQUIT SIGABRT SIGTERM
-cleanup()
+WORKDIR="{{{workdir}}}"
+BINDIR="{{{bindir}}}"
+LOGFILE="{{{logfile}}}"
+STATEDIR="{{{statedir}}}"
+OUTPUTS_DIR="${WORKDIR}/outputs"
+ARCHIVE_DIR="${WORKDIR}/watchdog-archives"
+PIDFILE="${WORKDIR}/watchdog.pid"
+STAMPFILE="${WORKDIR}/watchdog.stamp"
+LMDB_STAMPFILE="${WORKDIR}/watchdog.lmdb_checked"
+
+# cf-execd runs cf-agent from a forked cf-execd child (3.18.0+, ENT-6182), so
+# two cf-execd processes are normal while an agent is running.
+EXECD_PROCS_MAX={{{execd_procs_max}}}
+AGENT_RUNTIME_MAX={{{agent_runtime_max}}}
+AGENT_CONCURRENCY_MAX={{{agent_concurrency_max}}}
+MIN_FREE_KB={{{min_free_kb}}}
+# Minutes between cf-check diagnose runs, 0 checks on every run
+LMDB_CHECK_INTERVAL={{{lmdb_check_interval}}}
+
+# Remediations to run for each detection. Empty means detect and log only.
+# They are read with eval in detected().
+{{#remediations}}
+REMEDIATE_{{@}}="{{{.}}}"
+{{/remediations}}
+
+SELECTED=""
+DETECTED=""
+NOTES=""
+SNAPSHOT_DIR=""
+LONG_AGENT_PIDS=""
+CORE_PIDS=""
+
+log()
 {
-    # Don't leave behind junk if the script is killed
-    if [ -d "${COLLECTION_DIR}" ]; then
-        rm -rf "${COLLECTION_DIR}"
+    echo "$(date) $*" >> "${LOGFILE}"
+}
+
+# A run that finds nothing logs nothing, so the log only grows when there is
+# something to look at. The mtime of STAMPFILE shows when the watchdog last ran.
+LOGGED_START=""
+log_start()
+{
+    if [ -z "${LOGGED_START}" ]; then
+        LOGGED_START=yes
+        log "Initiating watchdog $$"
     fi
 }
 
-all_cfengine_daemons_running()
+# Seconds since the epoch. Where date has no %s (AIX) fall back to awk, whose
+# srand() returns the previous seed, which srand() set to the current time.
+# Only a fallback: newer mawk seeds srand() with nanoseconds.
+epoch()
 {
-    /etc/rc.d/init.d/cfengine3 restart > ${COLLECTION_DIR}/etc_rc_d_init_d_cfengine3_restart.$(date +%s).log 2>&1
+    _epoch=$(date +%s 2> /dev/null)
+    case "${_epoch}" in
+        "" | *[!0-9]*) awk 'BEGIN { srand(); print srand() }' ;;
+        *) echo "${_epoch}" ;;
+    esac
+}
 
-    sleep 3
+# Log and, when a snapshot is being written, add a line to its report.
+note()
+{
+    log "$*"
+    if [ -n "${SNAPSHOT_DIR}" ]; then
+        echo "- $*" >> "${SNAPSHOT_DIR}/README.org"
+    fi
+}
 
-    # Log if any expected daemon is not running
-    if [ $(ps -ef -o args | grep -c ^\/var\/cfengine\/bin\/[c]f-execd) -lt 1 ]; then
-        echo "- *cf-execd is not running after service restart*" >> ${COLLECTION_REPORT}
-        echo "$(date) cf-execd is not running after service restart" | tee -a ${LOGFILE}
+cleanup()
+{
+    # Don't leave half-written snapshots behind if we are killed
+    if [ -n "${SNAPSHOT_DIR}" ] && [ -d "${SNAPSHOT_DIR}" ]; then
+        rm -rf "${SNAPSHOT_DIR}"
     fi
-    if [ $(ps -ef -o args | grep -c ^\/var\/cfengine\/bin\/[c]f-serverd) -lt 1 ]; then
-        echo "- *cf-serverd is not running after service restart*" >> ${COLLECTION_REPORT}
-        echo "$(date) cf-serverd is not running after service restart" | tee -a ${LOGFILE}
+    rm -f "${STAMPFILE}.$$"
+    if [ -s "${PIDFILE}" ] && [ "$(cat "${PIDFILE}")" = "$$" ]; then
+        rm -f "${PIDFILE}"
     fi
-    if [ $(ps -ef -o args | grep -c ^\/var\/cfengine\/bin\/[c]f-monitord) -lt 1 ]; then
-        echo "- *cf-monitord is not running after service restart*" >> ${COLLECTION_REPORT}
-        echo "$(date) cf-monitord is not running after service restart" | tee -a ${LOGFILE}
+}
+trap 'cleanup; exit 1' HUP INT QUIT ABRT TERM
+
+selected()
+{
+    case " ${SELECTED} " in
+        *" $1 "*) return 0 ;;
+    esac
+    return 1
+}
+
+# Record a detection and select the remediations configured for it
+# (args: name "implicated pids" message). The implicated processes are the
+# ones cored if the detection's remediations include snapshot_cores.
+detected()
+{
+    _name="$1"
+    _pids="$2"
+    shift 2
+    log_start
+    log "Detected ${_name}: $*"
+    NOTES="${NOTES}- ${_name}: $*
+"
+    DETECTED="${DETECTED} ${_name}"
+    _remediations=""
+    eval "_remediations=\"\${REMEDIATE_${_name}}\""
+    SELECTED="${SELECTED} ${_remediations}"
+    case " ${_remediations} " in
+        *" snapshot_cores "*)
+            for _pid in ${_pids}; do
+                case " ${CORE_PIDS} " in
+                    *" ${_pid} "*) ;;
+                    *) CORE_PIDS="${CORE_PIDS} ${_pid}" ;;
+                esac
+            done
+            ;;
+    esac
+}
+
+# Archive state and outputs to $1, leaving out a hub's PostgreSQL data
+# (state/pg), which is large and live.
+workdir_tar()
+{
+    (
+        cd "${WORKDIR}" || exit 1
+        _tar=$1
+        set -- outputs
+        for _f in state/*; do
+            [ "${_f}" = state/pg ] || set -- "$@" "${_f}"
+        done
+        tar -c -f "${_tar}" "$@"
+    ) 2> /dev/null
+}
+
+# Run a command, killed after $1 seconds where timeout(1) exists (not on AIX),
+# so that a hung command cannot hold up this and, through the pidfile, every
+# later watchdog run.
+bounded()
+{
+    _secs=$1
+    shift
+    if command -v timeout > /dev/null 2>&1; then
+        timeout "${_secs}" "$@"
+    else
+        "$@"
+    fi
+}
+
+# The PID namespace this watchdog runs in. Containers have their own, and their
+# processes, CFEngine in a container included, show in ps on the host. Empty
+# where /proc has no namespaces (AIX, old kernels), then nothing is filtered.
+PIDNS=$(readlink "/proc/$$/ns/pid" 2> /dev/null)
+
+# Print "pid etime args" for every process running a binary from BINDIR whose
+# name starts with cf-, in this watchdog's PID namespace. A process started
+# through another path (PATH, a relative path, a symlink) counts when
+# /proc/<pid>/exe is the same file, and is printed with its BINDIR path. The
+# header line is skipped rather than suppressed with "pid=" for portability.
+# -A rather than -e, which on the BSDs means "show the environment".
+cf_procs()
+{
+    ps -A -o pid,etime,args \
+        | awk -v prefix="${BINDIR}/cf-" 'NR > 1 && (index($3, prefix) == 1 || $3 ~ /(^|\/)cf-[a-z]+$/)' \
+        | while read -r _pid _etime _exe _args; do
+            case "${_exe}" in
+                "${BINDIR}"/cf-*) ;;
+                *)
+                    _exe="${BINDIR}/${_exe##*/}"
+                    _real=$(readlink "/proc/${_pid}/exe" 2> /dev/null)
+                    if [ -z "${_real}" ] || [ "${_real}" != "$(readlink -f "${_exe}" 2> /dev/null)" ]; then
+                        continue
+                    fi
+                    ;;
+            esac
+            # A namespace that can't be read counts as ours: missing a running
+            # cf-execd would start another one.
+            _ns=$(readlink "/proc/${_pid}/ns/pid" 2> /dev/null)
+            if [ -z "${PIDNS}" ] || [ -z "${_ns}" ] || [ "${_ns}" = "${PIDNS}" ]; then
+                echo "${_pid} ${_etime} ${_exe}${_args:+ ${_args}}"
+            fi
+        done
+}
+
+# Print "pid etime args" for processes running exactly BINDIR/<name>.
+procs_named()
+{
+    cf_procs | awk -v exe="${BINDIR}/$1" '$3 == exe'
+}
+
+# Convert the etime column ([[dd-]hh:]mm:ss) to seconds, keeping the pid.
+etime_seconds()
+{
+    awk '{
+        n = split($2, t, ":")
+        days = 0
+        if (index(t[1], "-") > 0) {
+            split(t[1], d, "-")
+            days = d[1]
+            t[1] = d[2]
+        }
+        if (n == 3) {
+            s = ((days * 24 + t[1]) * 60 + t[2]) * 60 + t[3]
+        } else {
+            s = t[1] * 60 + t[2]
+        }
+        print $1, s
+    }'
+}
+
+free_kb()
+{
+    df -Pk "$1" | tail -n 1 | awk '{print $4}'
+}
+
+# Size in KB of what workdir_tar archives.
+workdir_kb()
+{
+    (
+        cd "${WORKDIR}" || exit 1
+        set -- outputs
+        for _f in state/*; do
+            [ "${_f}" = state/pg ] || set -- "$@" "${_f}"
+        done
+        du -sk "$@" 2> /dev/null | awk '{s += $1} END {print s + 0}'
+    )
+}
+
+# Resident size in KB of a process, roughly what its core takes. The virtual
+# size would overstate it many times (malloc arenas, the LMDB maps), so the
+# space is checked again once the core is written.
+process_kb()
+{
+    ps -p "$1" -o rss 2> /dev/null | tail -n +2 | awk '{print $1 + 0}'
+}
+
+# True when ARCHIVE_DIR keeps MIN_FREE_KB free after writing $1 KB more.
+# Compared in awk, the shell may only have 32-bit integers (AIX).
+room_for()
+{
+    [ -n "$(free_kb "${ARCHIVE_DIR}" | awk -v need="$1" -v min="${MIN_FREE_KB}" '$1 - need >= min')" ]
+}
+
+# Snapshots are put together next to the archives rather than in /tmp, which
+# may be a small tmpfs (the default on Debian 13) and would hold cores in RAM.
+make_snapshot_dir()
+{
+    if command -v mktemp > /dev/null 2>&1; then
+        mktemp -d "${ARCHIVE_DIR}/.snapshot.XXXXXX"
+    else
+        if [ -r /dev/urandom ]; then _rnd=/dev/urandom; else _rnd=/dev/random; fi
+        _dir="${ARCHIVE_DIR}/.snapshot.$(od -An -N7 -tx1 "${_rnd}" | tr -d ' \t\n')"
+        mkdir -m 700 "${_dir}" && echo "${_dir}"
+    fi
+}
+
+# Run a command with the umask this watchdog was started with, so daemons it
+# starts don't inherit the 077 used for snapshots.
+with_orig_umask()
+{
+    (
+        umask "${ORIG_UMASK}"
+        "$@"
+    )
+}
+
+# Use the service manager when there is one, so it doesn't fight the watchdog.
+service_cfengine()
+{
+    if [ -d /run/systemd/system ] && command -v systemctl > /dev/null 2>&1; then
+        # A unit in a failed state (such as the start limit, after repeated
+        # kills) refuses to start until the failure is cleared.
+        if [ "$1" != stop ]; then
+            for _u in cfengine3 $(systemctl show -p Wants cfengine3 2> /dev/null | sed 's/^Wants=//'); do
+                systemctl reset-failed "${_u}" > /dev/null 2>&1
+            done
+        fi
+        systemctl "$1" cfengine3
+    elif [ -x /etc/rc.d/init.d/cfengine3 ]; then
+        with_orig_umask /etc/rc.d/init.d/cfengine3 "$1"
+    elif [ -x /etc/init.d/cfengine3 ]; then
+        with_orig_umask /etc/init.d/cfengine3 "$1"
+    else
+        log "No service manager or cfengine3 init script found, cannot $1 CFEngine"
+        return 1
+    fi
+}
+
+# Save a core file and backtrace of a process (args: pid exe).
+dump_core()
+{
+    _pid="$1"
+    _exe="$2"
+    _core="${SNAPSHOT_DIR}/${_pid}_$(basename "${_exe}").core"
+    if command -v gencore > /dev/null 2>&1; then
+        # AIX
+        gencore "${_pid}" "${_core}" > "${SNAPSHOT_DIR}/gencore-${_pid}.output" 2>&1
+        echo "where" | dbx "${_exe}" "${_core}" > "${_core}.bt" 2>&1
+    elif command -v gcore > /dev/null 2>&1; then
+        # gcore appends .<pid> to the name it is given
+        gcore -o "${_core}" "${_pid}" > "${SNAPSHOT_DIR}/gcore-${_pid}.output" 2>&1
+        [ -f "${_core}.${_pid}" ] && mv "${_core}.${_pid}" "${_core}"
+        gdb -batch -ex "thread apply all bt" "${_exe}" "${_core}" > "${_core}.bt" 2>&1
+    else
+        note "No gencore or gcore available, no core taken for ${_pid} ${_exe}"
+        return
+    fi
+    if ! room_for 0; then
+        rm -f "${_core}" "${_core}.bt"
+        note "Core of ${_pid} ${_exe} took free space in ${ARCHIVE_DIR} below ${MIN_FREE_KB}KB, removed"
+        return
+    fi
+    echo "- [[./$(basename "${_core}")][core of ${_pid} ${_exe}]], [[./$(basename "${_core}").bt][backtrace]]" >> "${SNAPSHOT_DIR}/README.org"
+}
+
+snapshot_begin()
+{
+    SNAPSHOT_DIR="$(make_snapshot_dir)"
+    if [ -z "${SNAPSHOT_DIR}" ] || [ ! -d "${SNAPSHOT_DIR}" ]; then
+        SNAPSHOT_DIR=""
+        log "Could not create a snapshot directory, continuing without snapshot"
+        return 1
+    fi
+    _report="${SNAPSHOT_DIR}/README.org"
+    {
+        echo "#+Title: CFEngine Watchdog Engineering Summary [$(date '+%Y-%m-%d %a')]"
+        echo "* Detections"
+        printf '%s' "${NOTES}"
+        echo "* Observations"
+    } > "${_report}"
+
+    ps auxwww > "${SNAPSHOT_DIR}/ps_auxwww.txt" 2>&1
+    echo "- [[./ps_auxwww.txt][~ps auxwww~]]" >> "${_report}"
+    ps -elf > "${SNAPSHOT_DIR}/ps_-elf.txt" 2>&1
+    echo "- [[./ps_-elf.txt][~ps -elf~]]" >> "${_report}"
+    cf_procs > "${SNAPSHOT_DIR}/cf-procs.txt"
+    echo "- [[./cf-procs.txt][CFEngine processes]]" >> "${_report}"
+    find "${WORKDIR}" > "${SNAPSHOT_DIR}/find_workdir.txt" 2>&1
+    echo "- [[./find_workdir.txt][=${WORKDIR}= file list]] - before remediation" >> "${_report}"
+    tail -n 200 "${LOGFILE}" > "${SNAPSHOT_DIR}/watchdog.log.tail" 2>&1
+    echo "- [[./watchdog.log.tail][Last 200 lines of the watchdog log]]" >> "${_report}"
+
+    if selected snapshot_state; then
+        if room_for "$(workdir_kb)"; then
+            workdir_tar "${SNAPSHOT_DIR}/workdir-before-remediation.tar"
+            echo "- [[./workdir-before-remediation.tar][=state= and =outputs= before remediation]]" >> "${_report}"
+        else
+            note "Not enough space in ${ARCHIVE_DIR} to keep ${MIN_FREE_KB}KB free, state before remediation not archived"
+        fi
     fi
 
-    if [ $(ps -ef -o args | grep -c ^\/var\/cfengine\/bin\/[c]f-) -lt 1 ]; then
-        echo "- *No cf- processes running after service restart*" >> ${COLLECTION_REPORT}
-        echo "$(date) No cf- processes running after service restart" | tee -a ${LOGFILE}
+    if selected snapshot_cores; then
+        if [ -z "${CORE_PIDS}" ]; then
+            note "No implicated processes to core"
+        fi
+        for _pid in ${CORE_PIDS}; do
+            _exe=$(ps -p "${_pid}" -o args 2> /dev/null | tail -n +2 | awk '{print $1}')
+            if [ -z "${_exe}" ]; then
+                continue
+            elif room_for "$(process_kb "${_pid}")"; then
+                dump_core "${_pid}" "${_exe}"
+            else
+                note "Not enough space in ${ARCHIVE_DIR} to keep ${MIN_FREE_KB}KB free, no core taken of ${_pid} ${_exe}"
+            fi
+        done
     fi
+    echo "* Remediation" >> "${_report}"
+}
 
-    for each in execd serverd monitord; do
-        if [ $(ps -ef -o args | grep -c ^\/var\/cfengine\/bin\/[c]f-${each}) -lt 1 ]; then
-            /etc/rc.d/init.d/cfengine3 stop > ${COLLECTION_DIR}/etc_rc_d_init_d_cfengine3_stop.$(date +%s).log 2>&1
+snapshot_finish()
+{
+    [ -n "${SNAPSHOT_DIR}" ] || return
+    if selected snapshot_state; then
+        if room_for "$(workdir_kb)"; then
+            workdir_tar "${SNAPSHOT_DIR}/workdir-after-remediation.tar"
+            echo "- [[./workdir-after-remediation.tar][=state= and =outputs= after remediation]]" >> "${SNAPSHOT_DIR}/README.org"
+        else
+            note "Not enough space in ${ARCHIVE_DIR} to keep ${MIN_FREE_KB}KB free, state after remediation not archived"
+        fi
+    fi
+    cp "$0" "${SNAPSHOT_DIR}/watchdog"
+    echo "- [[./watchdog][=watchdog=]] - the watchdog that generated this report" >> "${SNAPSHOT_DIR}/README.org"
+
+    _archive="${ARCHIVE_DIR}/$(date +%Y-%m-%d)_$(epoch).tar.gz"
+    # The archive is at most the size of the snapshot (uncompressed)
+    _size=$(du -sk "${SNAPSHOT_DIR}" | awk '{print $1}')
+    if ! room_for "${_size}"; then
+        log "Not enough space in ${ARCHIVE_DIR} for the ${_size}KB snapshot while keeping ${MIN_FREE_KB}KB free, snapshot dropped"
+    else
+        # Written under another name and renamed when complete, so a failed
+        # write never leaves a truncated archive that pruning would keep.
+        _partial="${_archive}.partial"
+        _tarfailed="${SNAPSHOT_DIR}.tarfailed"
+        {
+            tar -c -f - -C "${SNAPSHOT_DIR}" . || : > "${_tarfailed}"
+        } | gzip > "${_partial}"
+        _gzip_rc=$?
+        if [ "${_gzip_rc}" -eq 0 ] && [ ! -e "${_tarfailed}" ] && mv "${_partial}" "${_archive}"; then
+            log "Snapshot stored in ${_archive}"
+        else
+            rm -f "${_partial}"
+            log "Failed to store snapshot in ${_archive}"
+        fi
+        rm -f "${_tarfailed}"
+    fi
+    rm -rf "${SNAPSHOT_DIR}"
+    SNAPSHOT_DIR=""
+}
+
+# Make sure there is room for a snapshot. Keeps the oldest archive (the first
+# event) and the newest, deletes the ones in between when space is short.
+snapshot_space_ok()
+{
+    mkdir -p "${ARCHIVE_DIR}"
+    chmod 700 "${ARCHIVE_DIR}"
+    # Left behind by a watchdog that was killed with SIGKILL
+    rm -rf "${ARCHIVE_DIR}"/.snapshot.* "${ARCHIVE_DIR}"/*.partial
+    if [ "$(free_kb "${ARCHIVE_DIR}")" -lt "${MIN_FREE_KB}" ]; then
+        log "${ARCHIVE_DIR} has less than ${MIN_FREE_KB}KB free, pruning archives"
+        # Archive names start with the date, so glob order is age order
+        set -- "${ARCHIVE_DIR}"/*.tar.gz
+        if [ -e "$1" ] && [ $# -gt 2 ]; then
+            _oldest="$1"
+            for _newest in "$@"; do :; done
+            for _a in "$@"; do
+                if [ "${_a}" != "${_oldest}" ] && [ "${_a}" != "${_newest}" ]; then
+                    rm -f "${_a}"
+                fi
+            done
+        fi
+        if [ "$(free_kb "${ARCHIVE_DIR}")" -lt "${MIN_FREE_KB}" ]; then
+            log "${ARCHIVE_DIR} still has less than ${MIN_FREE_KB}KB free"
             return 1
         fi
-    done
-
+    fi
     return 0
 }
 
-LOGFILE="/var/cfengine/watchdog.log"
-echo "$(date) Initiating watchdog $$" >> ${LOGFILE}
+# The pids are checked again, a snapshot may have taken minutes and an agent
+# that finished meanwhile may have had its pid reused.
+long_agent_pids()
+{
+    procs_named cf-agent | etime_seconds | awk -v max="${AGENT_RUNTIME_MAX}" '$2 > max {print $1}'
+}
 
-if [ -s $PIDFILE ]; then
-    # We have a pidfile
-    if ps -p $(cat $PIDFILE) > /dev/null 2>&1 ; then
-        # There is a process with the PID in the file, but is it stale?
-        if [ -d /proc ]; then
-            # We can know for sure if it's stale
-            actual_process="/proc/$(cat "$PIDFILE")"
-            newer="$(ls -1dt "$PIDFILE" "$actual_process" | head -n 1)"
-            if [ "$actual_process" = "$newer" ]; then
-                # Pidfile is stale, ignore it
-                echo $$ > $PIDFILE
-            else
-                # Pidfile is definitely correct
-                echo "$(date) Aborting execution of watchdog $$, existing watchdog process $(cat $PIDFILE) running" >> ${LOGFILE}
-                exit 1
-            fi
+kill_long_agents()
+{
+    _still=" $(long_agent_pids | tr '\n' ' ')"
+    for _pid in ${LONG_AGENT_PIDS}; do
+        case "${_still}" in
+            *" ${_pid} "*)
+                kill -s KILL "${_pid}" 2> /dev/null
+                note "Killed cf-agent ${_pid}, running longer than ${AGENT_RUNTIME_MAX}s"
+                ;;
+            *)
+                note "cf-agent ${_pid} finished before it was killed"
+                ;;
+        esac
+    done
+}
+
+kill_all()
+{
+    for _pid in $(cf_procs | awk '{print $1}'); do
+        kill -s KILL "${_pid}" 2> /dev/null
+    done
+    note "Killed all CFEngine processes"
+}
+
+purge_outputs()
+{
+    find "${OUTPUTS_DIR}" -type f -exec rm -f {} + 2> /dev/null
+    note "Purged ${OUTPUTS_DIR}"
+}
+
+cf_check_repair()
+{
+    if [ -x "${BINDIR}/cf-check" ]; then
+        if "${BINDIR}/cf-check" repair >> "${LOGFILE}" 2>&1; then
+            note "cf-check repair succeeded"
         else
-            # No /proc, pidfile shows a running process, we'll assume it's valid
-            echo "$(date) Aborting execution of watchdog $$, existing watchdog process $(cat $PIDFILE) running" >> ${LOGFILE}
-            exit 1
+            note "cf-check repair failed"
         fi
     else
-        # No current process matching pid in file
-        echo $$ > $PIDFILE
+        note "${BINDIR}/cf-check not found, cannot repair databases"
     fi
-else
-    # No pidfile at all
-    echo $$ > $PIDFILE
-fi
+}
 
-
-
-TMPDIR="/tmp"
-mkdir -p $TMPDIR
-CFENGINE_WORKDIR="/var/cfengine"
-CFENGINE_WORKDIR_COLLECTION=""
-OUTPUTS_DIR="${CFENGINE_WORKDIR}/outputs"
-ARCHIVE_DIR="/var/cfengine/watchdog-archives"
-mkdir -p "${ARCHIVE_DIR}"
-PATHOLOGY_COUNT=0
-PATHOLOGY_THRESHOLD=0
-
-# Collection Dir
-# - We create a directory in order to collect artifacts about our observations
-# - If there are enough pathology indicators found to warrant a report, the
-#   directory will be packaged for sending
-# Portable mktemp: https://stackoverflow.com/questions/10224921/how-to-create-a-temporary-file-with-portable-shell-in-a-secure-way#comment86787877_10235393
-# Adjusted, known to work on aix 7.1.0.0
-if [ -r "/dev/urandom" ]; then
-    RNDM="/dev/urandom"
-else
-    RNDM="/dev/random"
-fi
-length=7; safetemp=$(od -An -N${length} -tx1 ${RNDM} | tr -d ' \t').cfengine-watchdog
-COLLECTION_DIR="${TMPDIR}/${safetemp}"
-mkdir -p "${COLLECTION_DIR}"
-COLLECTION_REPORT="${COLLECTION_DIR}/README.org"
-echo "#+Title: CFEngine Watchdog Engineering Summary [$(date '+%Y-%m-%d %a')]" >> ${COLLECTION_REPORT}
-echo "* Pathologies" >> ${COLLECTION_REPORT}
-
-ARCHIVE_DIR_FREEk=$(df -k ${ARCHIVE_DIR} | tail -n 1 | awk '{print $3}')
-if [ "${ARCHIVE_DIR_FREEk}" -lt 500000 ]; then
-    echo "$(date) ${ARCHIVE_DIR} has less than 500MB free space, initiating watchdog archive cleanup" | tee -a ${LOGFILE}
-    # Archive dir has less than 500MB, cleanup leaving oldest and newest archives
-    files=$(ls ${ARCHIVE_DIR})
-    count=$(echo $files | wc -w)
-    _counter=0
-    for i in $files; do
-        if [ "${_counter}" -eq 0 ]; then
-            echo "Not deleting $i it's the oldest and may contain valuable information about the first event"
-        elif [ "${_counter}" -eq "$(( $count - 1))" ]; then
-            echo "Not deleting $i it's the most recent"
-        else
-            echo "Delete $i"
-            rm "${ARCHIVE_DIR}/$i"
-        fi
-        _counter=$((1 + ${_counter}))
+purge_lmdb()
+{
+    for _f in "${STATEDIR}"/*.lmdb*; do
+        [ -e "${_f}" ] && rm -f "${_f}"
     done
-    ARCHIVE_DIR_FREEk=$(df -k ${ARCHIVE_DIR} | tail -n 1 | awk '{print $3}')
-    if [ "${ARCHIVE_DIR_FREEk}" -lt 500000 ]; then
-        echo "$(date) ${ARCHIVE_DIR} still has less than 500MB free space after cleaning up archives." | tee -a ${LOGFILE}
-        echo "$(date) Aborting watchdog $$" | tee -a ${LOGFILE}
-        cleanup
+    note "Purged databases in ${STATEDIR}"
+}
+
+# With systemd, start the cf-execd unit, clearing a failed state (such as the
+# start limit after repeated crashes) first. A masked unit is left alone, that
+# is the administrator's choice. Without systemd, or without a cf-execd unit
+# (installed from source, for example), start cf-execd directly.
+start_cf_execd()
+{
+    _load=""
+    if [ -d /run/systemd/system ] && command -v systemctl > /dev/null 2>&1; then
+        _load=$(systemctl show -p LoadState cf-execd 2> /dev/null)
+    fi
+    case "${_load}" in
+        "" | LoadState=not-found | LoadState=)
+            with_orig_umask "${BINDIR}/cf-execd" >> "${LOGFILE}" 2>&1
+            ;;
+        *)
+            systemctl reset-failed cf-execd > /dev/null 2>&1
+            systemctl start cf-execd >> "${LOGFILE}" 2>&1
+            ;;
+    esac
+    for _try in 1 2 3 4 5; do
+        if [ -n "$(procs_named cf-execd)" ]; then
+            note "Started cf-execd"
+            return 0
+        fi
+        sleep 1
+    done
+    note "Failed to start cf-execd"
+    return 1
+}
+
+# Restart CFEngine, retrying up to 10 times until cf-execd, cf-serverd and
+# cf-monitord are all running.
+restart_daemons()
+{
+    for _try in 1 2 3 4 5 6 7 8 9 10; do
+        service_cfengine restart >> "${LOGFILE}" 2>&1
+        sleep 3
+        _missing=""
+        for _d in cf-execd cf-serverd cf-monitord; do
+            if [ -x "${BINDIR}/${_d}" ] && [ -z "$(procs_named "${_d}")" ]; then
+                _missing="${_missing} ${_d}"
+            fi
+        done
+        if [ -z "${_missing}" ]; then
+            note "Restarted CFEngine (attempt ${_try})"
+            return 0
+        fi
+        log "Not running after restart attempt ${_try}:${_missing}"
+        # Leave whatever did start running after the last attempt
+        if [ "${_try}" -lt 10 ]; then
+            service_cfengine stop >> "${LOGFILE}" 2>&1
+            sleep 10
+        fi
+    done
+    note "Failed to get all CFEngine daemons running after 10 attempts, giving up"
+    return 1
+}
+
+#### Main
+
+# Snapshots hold state, outputs and cores that only root may read. Daemons are
+# started with the original umask (with_orig_umask).
+ORIG_UMASK=$(umask)
+umask 077
+
+# A pid in the pidfile only blocks this run if that process is still a
+# watchdog; after a reboot or a kill the pid may belong to something else.
+if [ -s "${PIDFILE}" ]; then
+    _other="$(cat "${PIDFILE}")"
+    if ps -p "${_other}" -o args 2> /dev/null | tail -n +2 | grep -F "${BINDIR}/watchdog" > /dev/null; then
+        log_start
+        log "Aborting watchdog $$, watchdog ${_other} is still running"
         exit 1
     fi
+    log_start
+    log "Ignoring stale pidfile for ${_other}"
 fi
+echo $$ > "${PIDFILE}"
+touch "${STAMPFILE}.$$"
 
-# We check free space in tmp second (in case tmp is on same filesystem as archives, and archives get cleaned up)
-TMPDIR_FREEk=$(df -k ${TMPDIR} | tail -n 1 | awk '{print $3}')
-if [ "${TMPDIR_FREEk}" -lt 500000 ]; then
-    echo "$(date) ${TMPDIR} has less than 500MB free space" | tee -a ${LOGFILE}
-    echo "$(date) Aborting watchdog $$" | tee -a ${LOGFILE}
-    cleanup
-    exit 1
-fi
-
-
-# Pathology #1: cf-execd is not running.
-# While not strictly a pathology, it is non-standard to run cf-agent without cf-execd.
-ps -ef -o args | grep ^\/var\/cfengine\/bin\/[c]f-execd > "${COLLECTION_DIR}/ps_grep_cf-execd.txt"
-_COUNT_CF_EXECD_PROCS="$(cat ${COLLECTION_DIR}/ps_grep_cf-execd.txt | wc -l)"
-if [ "${_COUNT_CF_EXECD_PROCS}" -lt "1" ]; then
-    echo "$(date) Found cf-execd not running" >> ${LOGFILE}
-    echo "- cf-execd not running" >> ${COLLECTION_REPORT}
-    PATHOLOGY_COUNT=$((${PATHOLOGY_COUNT}+1))
-fi
-
-# Pathology #1.5: More than one cf-execd is running.
-/var/cfengine/bin/cf-promises --show-vars=default:sys.cf > "${COLLECTION_DIR}/cf-promises_--show-vars=default:sys.cf.txt"
-CF_VERSION_MINOR_RUNNING="$(awk '/cf_version_minor / {print $2}' ${COLLECTION_DIR}/cf-promises_--show-vars=default:sys.cf.txt)"
-# At 3.18.0 cf-execd began running cf-agent from a child process instead of a thread on POSIX systems (ENT-6182)
-_COUNT_CF_EXECD_PROCS_THRESHOLD=1
-if [ "${CF_VERSION_MINOR_RUNNING}" -ge "18" ]; then
-    _COUNT_CF_EXECD_PROCS_THRESHOLD=2
-fi
-
-if [ "${_COUNT_CF_EXECD_PROCS}" -gt "${_COUNT_CF_EXECD_PROCS_THRESHOLD}" ]; then
-    echo "$(date) Found ${_COUNT_CF_EXECD_PROCS} cf-execd processes running" >> ${LOGFILE}
-    echo "- Found ${_COUNT_CF_EXECD_PROCS} cf-execd running" >> ${COLLECTION_REPORT}
-    PATHOLOGY_COUNT=$((${PATHOLOGY_COUNT}+1))
-fi
-
-# Pathology #2: cf-agent execution times exceed body executor control agent_expireafter
-# cf-agent processes launched by cf-execd have not communicated back to cf-execd
-# within $(agent_expireafter). This may be OK, but may also indicate that
-# cf-agent is hung.
-# Outputs could be empty because:
-# - cf-execd hasn't executed cf-agent since purging outputs
-# - cf-agent is not producing output (the expected normal state)
-if [ "$(ls -A ${OUTPUTS_DIR})" ]; then
-    observation=$(find "${OUTPUTS_DIR}" ! -name previous | xargs grep "cf-execd: timeout waiting for output from agent")
-    if [ -n "$observation" ]; then
-        count=$(expr 0 + $(echo -n "${observation}" | wc -l))
-        echo "$(date) Found ${count} occurrences of cf-execd terminating unresponsive cf-agent" >> ${LOGFILE}
-        echo "- ${count} cf-agent terminations" >> ${COLLECTION_REPORT}
-        PATHOLOGY_COUNT=$((${PATHOLOGY_COUNT}+1))
-    fi
-fi
-
-# Pathology #3: cf-agent process(s) running longer than expected
-# While not strictly a pathology, this may indicate a hung agent
-# On AIX, etime (and etimes) is displayed in human readable form
-# e.g:
-#    USER      PID     ELAPSED COMMAND
-#    root 10551366  5-00:35:58 /var/cfengine/bin/cf-agent
-# We have to convert that into seconds so that we can determine if it's been
-# running longer than we expect, that's what the second awk command is for.
-observation=$(ps -e -o user,pid,etime,args | awk 'FNR == 1 {next} /\/var\/cfengine\/bin\/cf-agent/ {print $3}' | awk 'BEGIN { FS = ":" } \
-{
-  if (NF == 2) {
-    etimes = $1*60 + $2
-  } else if (NF == 3) {
-    split($1, a, "-");
-    if (a[2] != "" ) {
-      etimes = ((a[1]*24+a[2])*60 + $2) * 60 + $3;
-    } else {
-      etimes = ($1*60 + $2) * 60 + $3;
-    }
-  }
- if (etimes > 300) {
-   print
-}
-}')
-if [ ${#observation} -gt 0 ]; then
-    count=$(expr 1 + $(echo -n "${observation}" | wc -l))
-    echo "$(date) Found ${count} cf-agent processes running longer than 300s" >> ${LOGFILE}
-    echo "- ${count} cf-agent processes running longer than 300s" >> ${COLLECTION_REPORT}
-    PATHOLOGY_COUNT=$((${PATHOLOGY_COUNT}+1))
-fi
-
-# Pathology #4: High number of concurrent cf-agent processes
-# While cf-agent is designed to be able to run concurrently, having many
-# concurrent cf-agent processes may indicate an an issue like an agent pile up
-observation=$(ps -e -o pid,etime,args | awk '/\/var\/cfengine\/bin\/cf-agent/ {print}')
-if [ ${#observation} -gt 0 ]; then
-    count=$(expr 1 + $(echo -n "${observation}" | wc -l))
-    if [ ${count} -gt 3 ]; then
-      echo "$(date) Found ${count} concurrently running agents" >> ${LOGFILE}
-      echo "- ${count} concurrently running cf-agent processes" >> ${COLLECTION_REPORT}
-      PATHOLOGY_COUNT=$((${PATHOLOGY_COUNT}+1))
-    fi
-fi
-
-# Pathology #5: cf-check has encountered a critical issue
-# This indicates that there are one or more integrity issues
-if [ -x /var/cfengine/bin/cf-check ]; then
-    observation=$(/var/cfengine/bin/cf-check diagnose /var/cfengine/state/*.lmdb)
-    if [ $? -ne 0 ]; then
-      echo "$(date) cf-check observed critical integrity issues" >> ${LOGFILE}
-      echo "- cf-check observed critical integrity issues" >> ${COLLECTION_REPORT}
-      echo "  #+begin_example\n${observation}\n#+end_example" >> ${COLLECTION_REPORT}
-    fi
-fi
-
-if [ "${PATHOLOGY_COUNT}" -gt "${PATHOLOGY_THRESHOLD}" ]; then
-
-    echo "$(date) Found ${PATHOLOGY_COUNT} symptoms, threshold (${PATHOLOGY_THRESHOLD}) breached." | tee -a ${LOGFILE}
-    echo "* Observations" >> ${COLLECTION_REPORT}
-
-    ps auxwww > "${COLLECTION_DIR}/ps_auxwww.txt"
-    echo "- [[./ps_auxwww.txt][~ps auxwww~]]" >> ${COLLECTION_REPORT}
-
-    ps -elf > "${COLLECTION_DIR}/ps_-elf.txt"
-    echo "- [[./ps_-elf.txt][~ps -elf~]]" >> ${COLLECTION_REPORT}
-
-    find "${CFENGINE_WORKDIR}" >> "${COLLECTION_DIR}/find__var_cfengine.txt"
-    echo "- [[./find__var_cfengine.txt][=/var/cfengine= file list]] - Before remediation" >> ${COLLECTION_REPORT}
-
-    tar -c -f "${COLLECTION_DIR}/sys.workdir-before-remediation.tar" -C "${CFENGINE_WORKDIR}" state outputs
-    echo "- [[./sys.workdir-before-remediation.tar][=sys.workdir-before-remediation.tar=]] - CFEngine WORKDIR artifacts before remediation" >> ${COLLECTION_REPORT}
-
-    ps -efl | grep cf- > "${COLLECTION_DIR}/cf-procs.txt"
-    echo "- [[./cf-procs.txt][~ps -efl | grep cf-~]]" >> ${COLLECTION_REPORT}
-
-    echo "$(date) Initiating apoptosis" | tee -a ${LOGFILE}
-    while IFS= read -r proc; do
-        _PID=$(echo $proc | awk '{print $4}')
-        _PROC=$(echo $proc | awk '{print $15}')
-        _PROCFILE=$(echo "$_PROC" | sed 's./._.g')
-        _COREFILE=$(printf "%s_%s.core" "$_PID" "$_PROCFILE")
-        _COREPATH=$(printf "%s/%s" "${COLLECTION_DIR}" "$_COREFILE")
-        _DBX_ERR_LOG=$(printf "%s/%s.dbx.err" "${COLLECTION_DIR}" "$_COREFILE")
-
-        gencore "$_PID" "$_COREPATH" > "${COLLECTION_DIR}/gencore-$_PID.output" 2>&1
-        echo "- [[./gencore-$_PID.output][output from gencore $_PID $_COREPATH]]" >> ${COLLECTION_REPORT}
-        echo "- [[./$_COREFILE][core from $_PID]]" >> ${COLLECTION_REPORT}
-
-        observation=$(echo "where" | dbx "$_PROC" "$_COREPATH" 2> "$_DBX_ERR_LOG")
-        echo "  - backtrace:" >> ${COLLECTION_REPORT}
-        echo "    #+begin_example\n${observation}\n#+end_example" >> ${COLLECTION_REPORT}
-        echo "  - dbx stderr: [[./$(basename $_DBX_ERR_LOG)][dbx $_PROC $_COREPATH]]" >> ${COLLECTION_REPORT}
-        kill -s SIGKILL "$_PID" > "${COLLECTION_DIR}/kill_$_PID.txt" 2>&1
-        echo "  - [[./kill_$_PID.txt][~kill -s SIGKILL $_PID~]]" >> ${COLLECTION_REPORT}
-
-    done < "${COLLECTION_DIR}/cf-procs.txt"
-
-    echo "- Purged outputs (don't want them to trigger pathology remediation more than once)" >> ${COLLECTION_REPORT}
-    for each in $(ls -A "${CFENGINE_WORKDIR}/outputs/"); do
-        rm "${CFENGINE_WORKDIR}/outputs/${each}"
-    done
-
-    # Switch to more intelligent cf-check repair in 3.12.3
-    echo "- Purged LMDBs" >> ${COLLECTION_REPORT}
-    for each in ${CFENGINE_WORKDIR}/state/*.lmdb*; do
-        rm "${each}"
-    done
-
-    tar -c -f "${COLLECTION_DIR}/sys.workdir-after-remediation.tar" -C "${CFENGINE_WORKDIR}" state outputs
-    echo "- [[./sys.workdir-after-remediation.tar][=sys.workdir-after-remediation.tar=]] - CFEngine WORKDIR artifacts after remediation" >> ${COLLECTION_REPORT}
-
-####+begin_critical
-    # We will re-try up to 10 times to get all the daemons running
-    echo "$(date) Initiating anastasis" | tee -a ${LOGFILE}
-    for try in 1 2 3 4 5 6 7 8 9 10; do
-        echo "- Anastasis [[./remediation-re-start-try-${try}.log][try ${try}]]" >> ${COLLECTION_REPORT}
-        if all_cfengine_daemons_running > "${COLLECTION_DIR}/remediation-re-start-try-${try}.log"; then break; fi
-        if [ "${try}" -ne 10 ]; then
-            echo "Attempt $((1 + ${try})) of 10 in 10 seconds ..." >> ${LOGFILE}
-            sleep 10
-        else
-            echo "$(date) Failed to bring all services online after 10 retries, giving up" | tee -a ${LOGFILE}
-            echo "- Failed to bring all services online after 10 retries, giving up" >> ${COLLECTION_REPORT}
-        fi
-    done
-####+end_critical
-
-
-    tar -c -f "${COLLECTION_DIR}/sys.workdir-after-restarting.tar" -C "${CFENGINE_WORKDIR}" state outputs
-    echo "- [[./sys.workdir-after-restarting.tar][=sys.workdir-after-restarting.tar=]] - CFEngine WORKDIR artifacts after restarting" >> ${COLLECTION_REPORT}
-
-    cp $0 ${COLLECTION_DIR}/watchdog
-    echo "- [[./watchdog][=watchdog=]] - The watchdog that generated this report" >> ${COLLECTION_REPORT}
-
-    # Package the artifacts together
-    tar -c -f "${COLLECTION_DIR}.tar" -C "${COLLECTION_DIR}" .
-    gzip "${COLLECTION_DIR}.tar"
-    mv "${COLLECTION_DIR}.tar.gz" "${ARCHIVE_DIR}/$(date +%Y-%m-%d_%s).tar.gz"
-    echo "$(date) Collected artifacts stored in ${ARCHIVE_DIR}/$(date +%Y-%m-%d_%s).tar.gz" | tee -a ${LOGFILE}
-elif [ "${PATHOLOGY_COUNT}" -gt 0 ]; then
-    echo "$(date) Found ${PATHOLOGY_COUNT} symptoms, threshold (${PATHOLOGY_THRESHOLD}) not breached." | tee -a ${LOGFILE}
+# The process checks rely on ps listing every process. A ps that doesn't even
+# list this watchdog would make cf-execd look down, so they are skipped.
+LONG_AGENT_PIDS=""
+_execd_pids=""
+if [ -z "$(ps -A -o pid 2> /dev/null | awk -v p="$$" '$1 == p')" ]; then
+    log_start
+    log "ps -A does not list this watchdog, skipping the process checks"
 else
-    echo "$(date) Found ${PATHOLOGY_COUNT} symptoms, threshold (${PATHOLOGY_THRESHOLD}) not breached, no remediation or collection performed" >> ${LOGFILE}
-fi
-echo "$(date) DONE watchdog $$" >> ${LOGFILE}
+    # cf-execd is not running
+    _execd_count=$(procs_named cf-execd | wc -l | tr -d ' ')
+    if [ -x "${BINDIR}/cf-execd" ] && [ "${_execd_count}" -lt 1 ]; then
+        detected cf_execd_not_running "" "cf-execd is not running"
+    fi
 
+    # More cf-execd processes than expected
+    _execd_pids=$(procs_named cf-execd | awk '{print $1}')
+    if [ "${_execd_count}" -gt "${EXECD_PROCS_MAX}" ]; then
+        detected cf_execd_duplicate "${_execd_pids}" "${_execd_count} cf-execd processes running"
+    fi
+
+    # cf-agent running longer than expected, possibly hung
+    LONG_AGENT_PIDS=$(long_agent_pids)
+    if [ -n "${LONG_AGENT_PIDS}" ]; then
+        _count=$(echo "${LONG_AGENT_PIDS}" | wc -l | tr -d ' ')
+        detected agent_runtime_exceeded "${LONG_AGENT_PIDS}" "${_count} cf-agent processes running longer than ${AGENT_RUNTIME_MAX}s"
+    fi
+
+    # Many concurrent cf-agent processes, possibly piling up
+    _agent_pids=$(procs_named cf-agent | awk '{print $1}')
+    _count=$(echo "${_agent_pids}" | grep -c .)
+    if [ "${_count}" -gt "${AGENT_CONCURRENCY_MAX}" ]; then
+        detected agent_concurrency "${_agent_pids}" "${_count} cf-agent processes running concurrently"
+    fi
+fi
+
+# cf-execd killed an agent that ran past agent_expireafter. Only outputs
+# written since the previous run count, so one event isn't reported forever.
+if [ -d "${OUTPUTS_DIR}" ]; then
+    if [ -f "${STAMPFILE}" ]; then
+        _count=$(find "${OUTPUTS_DIR}" -type f -newer "${STAMPFILE}" -exec grep -h "cf-execd: timeout waiting for output from agent" {} + 2> /dev/null | wc -l | tr -d ' ')
+    else
+        _count=$(find "${OUTPUTS_DIR}" -type f -exec grep -h "cf-execd: timeout waiting for output from agent" {} + 2> /dev/null | wc -l | tr -d ' ')
+    fi
+    if [ "${_count}" -gt 0 ]; then
+        # The agent is gone, cf-execd is what is left to look at
+        detected agent_timeout_logged "${_execd_pids}" "${_count} occurrences of cf-execd terminating an unresponsive cf-agent"
+    fi
+fi
+
+# cf-check found integrity problems in the local databases. Checked at most
+# every LMDB_CHECK_INTERVAL minutes, it reads every database.
+_now=$(epoch)
+_last=$(cat "${LMDB_STAMPFILE}" 2> /dev/null)
+case "${_last}" in
+    "" | *[!0-9]*) _last=0 ;;
+esac
+if [ $((_now - _last)) -ge $((LMDB_CHECK_INTERVAL * 60)) ] \
+    && [ -x "${BINDIR}/cf-check" ] && ls "${STATEDIR}"/*.lmdb > /dev/null 2>&1; then
+    echo "${_now}" > "${LMDB_STAMPFILE}"
+    _out=$(bounded 300 "${BINDIR}/cf-check" diagnose "${STATEDIR}"/*.lmdb 2>&1)
+    _rc=$?
+    if [ "${_rc}" -eq 124 ]; then
+        detected lmdb_integrity "" "cf-check diagnose did not finish within 300s"
+    elif [ "${_rc}" -ne 0 ]; then
+        detected lmdb_integrity "" "cf-check diagnose reported problems"
+        NOTES="${NOTES}  #+begin_example
+${_out}
+  #+end_example
+"
+    fi
+fi
+
+if [ -z "${DETECTED}" ]; then
+    :
+elif [ -z "$(printf '%s' "${SELECTED}" | tr -d ' ')" ]; then
+    log "Detected${DETECTED}, no remediations configured"
+else
+    log "Detected${DETECTED}, remediating with:$(echo " ${SELECTED}" | tr ' ' '\n' | sort -u | tr '\n' ' ')"
+
+    if selected snapshot_cores || selected snapshot_state; then
+        SELECTED="${SELECTED} snapshot"
+    fi
+    if selected snapshot; then
+        if snapshot_space_ok; then
+            snapshot_begin
+        else
+            log "Not enough free space, continuing without snapshot"
+        fi
+    fi
+
+    selected kill_long_agents && kill_long_agents
+    selected stop_daemons && service_cfengine stop >> "${LOGFILE}" 2>&1 && note "Stopped CFEngine"
+    selected kill_all && kill_all
+    selected purge_outputs && purge_outputs
+    selected cf_check_repair && cf_check_repair
+    selected purge_lmdb && purge_lmdb
+    if selected restart_daemons; then
+        restart_daemons
+    elif selected start_cf_execd; then
+        start_cf_execd
+    fi
+
+    snapshot_finish
+fi
+
+mv -f "${STAMPFILE}.$$" "${STAMPFILE}"
+[ -n "${LOGGED_START}" ] && log "DONE watchdog $$"
 cleanup
