@@ -31,25 +31,110 @@ bundle common cfe_internal_hub_vars
   classes:
     "cfe_enterprise_have_SSLCACertificateFile_defined" -> { "ENT-11421" }
       scope => "namespace",
-      expression => isvariable("SSLCACertificateFile");
+      expression => and(
+        isvariable("SSLCACertificateFile"),
+        not(isvariable("_SSLCACertificateFile_invalid"))
+      );
 
   vars:
     policy_server::
-      "http_port" -> { "ENT-12151" }
-        string => ifelse(
+      # The ports are rendered unescaped into httpd.conf and Mission Portal
+      # config, so a value set from Augments or CMDB is only used if it is a
+      # port number (1-65535), otherwise the default is used and a warning is
+      # reported (cfe_internal_enterprise_mission_portal).
+      #
+      # The underscore prefixed variables are internal and not meant to be set
+      # from Augments or CMDB. The pattern is always set here, so it can not be
+      # changed. The invalid markers are variables, not classes, because they
+      # must be evaluated before the value is replaced by the default below,
+      # and in a common bundle all vars promises are evaluated before classes
+      # promises in each pass.
+      "_port_regex" -> { "ENT-15037" }
+        # The trailing $ is needed: regcmp() only accepts a match covering the
+        # whole string, but does not backtrack into later alternatives, so
+        # without it 10000-65535 would be rejected after 1000-6553 matched.
+        string => "(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$";
+
+      # A list or data container can not be checked with regcmp(), since
+      # promises referencing it as a scalar are skipped, so anything that is
+      # not a string is rejected separately.
+      "_http_port_invalid" -> { "ENT-15037" }
+        string => "true",
+        if => and(
           isvariable("cfe_internal_hub_vars.http_port"),
-          "$(cfe_internal_hub_vars.http_port)",
-          "80"
+          not(strcmp(type("cfe_internal_hub_vars.http_port"), "string"))
+        );
+
+      "_https_port_invalid" -> { "ENT-15037" }
+        string => "true",
+        if => and(
+          isvariable("cfe_internal_hub_vars.https_port"),
+          not(strcmp(type("cfe_internal_hub_vars.https_port"), "string"))
+        );
+
+      "_http_port_invalid" -> { "ENT-15037" }
+        string => "true",
+        if => and(
+          isvariable("cfe_internal_hub_vars.http_port"),
+          not(regcmp("$(_port_regex)", "$(cfe_internal_hub_vars.http_port)"))
+        ),
+        comment => "Set when the value from Augments or CMDB is rejected, so that the default is used and a warning is reported";
+
+      "_https_port_invalid" -> { "ENT-15037" }
+        string => "true",
+        if => and(
+          isvariable("cfe_internal_hub_vars.https_port"),
+          not(regcmp("$(_port_regex)", "$(cfe_internal_hub_vars.https_port)"))
+        ),
+        comment => "Set when the value from Augments or CMDB is rejected, so that the default is used and a warning is reported";
+
+      "http_port" -> { "ENT-12151", "ENT-15037" }
+        string => "80",
+        if => or(
+          not(isvariable("cfe_internal_hub_vars.http_port")),
+          isvariable("cfe_internal_hub_vars._http_port_invalid")
         ),
         comment => "Mission portal's webserver HTTP port. Default 80";
 
-      "https_port" -> { "ENT-12151" }
-        string => ifelse(
-          isvariable("cfe_internal_hub_vars.https_port"),
-          "$(cfe_internal_hub_vars.https_port)",
-          "443"
+      "https_port" -> { "ENT-12151", "ENT-15037" }
+        string => "443",
+        if => or(
+          not(isvariable("cfe_internal_hub_vars.https_port")),
+          isvariable("cfe_internal_hub_vars._https_port_invalid")
         ),
         comment => "Mission portal's webserver HTTPS port. Default 443";
+
+      # SSLCACertificateFile has no default and is only set from Augments or
+      # CMDB. It is rendered unescaped inside double quotes in httpd.conf, so
+      # it is only used if it is an absolute path without quotes, backslashes
+      # or newlines, otherwise the directive is left out and a warning is
+      # reported (cfe_internal_enterprise_mission_portal).
+      "_SSLCACertificateFile_regex" -> { "ENT-15037" }
+        string => "/[A-Za-z0-9 _.,:+@=~/-]*";
+
+      "_SSLCACertificateFile_invalid" -> { "ENT-15037" }
+        string => "true",
+        if => and(
+          isvariable("cfe_internal_hub_vars.SSLCACertificateFile"),
+          not(
+            strcmp(
+              type("cfe_internal_hub_vars.SSLCACertificateFile"), "string"
+            )
+          )
+        );
+
+      "_SSLCACertificateFile_invalid" -> { "ENT-15037" }
+        string => "true",
+        if => and(
+          isvariable("cfe_internal_hub_vars.SSLCACertificateFile"),
+          not(
+            regcmp(
+              "$(_SSLCACertificateFile_regex)",
+              "$(cfe_internal_hub_vars.SSLCACertificateFile)"
+            )
+          )
+        ),
+        comment => "Set when the value from Augments or CMDB is rejected, so that the directive is left out and a warning is reported";
 
       "docroot"
         string => "$(sys.workdir)/httpd/htdocs",
