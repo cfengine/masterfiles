@@ -13,7 +13,12 @@ bundle agent cfe_internal_enterprise_mission_portal
       # so it is visible in datastate() used in httpd.conf template rendering in bundle cfe_internal_enterprise_mission_portal_apache
       comment => "If php-fpm and mod_http2.so are present then http2 is enabled
                     and we use this class in httpd.conf to configure accordingly.";
-
+@if minimum_version(3.30)
+    "mission_portal_php_fpm_unix_sockets" -> { "ENT-15000" }
+      expression => "mission_portal_http2_enabled",
+      scope => "namespace",
+      comment => "SELinux policy in hub packages before 3.30 does not allow php-fpm to create unix sockets.";
+@endif
   vars:
     policy_server.enterprise_edition.mission_portal_http2_enabled::
       "cpu_info_source" string => "/proc/cpuinfo";
@@ -262,6 +267,14 @@ bundle agent cfe_internal_enterprise_mission_portal
           "default:cfengine_enterprise_mission_portal_debug_php_fpm"
         );
 
+      "php_fpm_listen_data"
+        data => '{"php_fpm_unix_sockets":true}',
+        if => "mission_portal_php_fpm_unix_sockets";
+
+      "php_fpm_listen_data"
+        data => '{}',
+        unless => "mission_portal_php_fpm_unix_sockets";
+
       "php_fpm_state"
         data => mergedata(
           '{"vars": { "sys": { "workdir": "${default:sys.workdir}" } } }',
@@ -271,7 +284,8 @@ bundle agent cfe_internal_enterprise_mission_portal
           "min_spare_servers":"${php_fpm_www_pool_min_spare_servers}",
           "max_spare_servers":"${php_fpm_www_pool_max_spare_servers}"
           }',
-          "debug_php_fpm_data"
+          "debug_php_fpm_data",
+          "php_fpm_listen_data"
         );
 
   files:

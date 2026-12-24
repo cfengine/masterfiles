@@ -179,7 +179,12 @@ group = cfapache
 ;                            (IPv6 and IPv4-mapped) on a specific port;
 ;   '/path/to/unix/socket' - to listen on a unix socket.
 ; Note: This value is mandatory.
+{{#php_fpm_unix_sockets}}
 listen = {{{vars.sys.workdir}}}/httpd/php-fpm.sock
+{{/php_fpm_unix_sockets}}
+{{^php_fpm_unix_sockets}}
+listen = 127.0.0.1:9000
+{{/php_fpm_unix_sockets}}
 
 ; Set listen(2) backlog.
 ; Default Value: 511 (-1 on Linux, FreeBSD and OpenBSD)
@@ -194,9 +199,11 @@ listen = {{{vars.sys.workdir}}}/httpd/php-fpm.sock
 ;listen.owner = nobody
 ;listen.group = nobody
 ;listen.mode = 0660
+{{#php_fpm_unix_sockets}}
 listen.owner = cfapache
 listen.group = cfapache
 listen.mode = 0660
+{{/php_fpm_unix_sockets}}
 
 ; When POSIX Access Control Lists are supported you can set them using
 ; these options, value is a comma separated list of user/group names.
@@ -635,6 +642,7 @@ access.log = {{{vars.sys.workdir}}}/httpd/logs/www-pool.access.log
 ;php_admin_value[error_log] = /var/log/fpm-php.www.log
 ;php_admin_flag[log_errors] = on
 ;php_admin_value[memory_limit] = 32M
+{{#php_fpm_unix_sockets}}
 
 ; Mission Portal workers wait on loopback API requests. With one shared pool, all workers can end up
 ; waiting for API requests that have no free worker left, so the API runs in its own pool.
@@ -650,3 +658,4 @@ pm.max_children = {{{max_children}}}
 pm.start_servers = {{{start_servers}}}
 pm.min_spare_servers = {{{min_spare_servers}}}
 pm.max_spare_servers = {{{max_spare_servers}}}
+{{/php_fpm_unix_sockets}}
