@@ -1223,13 +1223,8 @@ bundle agent cfe_autorun_inventory_dmidecode
         string => $(processor_array[1]),
         if => "processor_match";
 
-      "split_pscomputername"
-        slist => string_split($(system_array[1]), "PSComputerName\s.*", 2),
-        if => "system_match",
-        comment => "Work around weird appearance of PSComputerName into System manufacturer";
-
       "dmi[system-manufacturer]"
-        string => nth(split_pscomputername, 0),
+        string => $(system_array[1]),
         if => "system_match",
         meta => { "inventory", "attribute_name=System manufacturer" };
 
@@ -1258,7 +1253,7 @@ bundle agent cfe_autorun_inventory_dmidecode
 
       "system_match"
         expression => regextract(
-          ".*Manufacturer\W+(.*)",
+          "^Manufacturer[ \t]*:[ \t]*([^\r\n]*)",
           execresult(
             "gwmi -query 'SELECT Manufacturer FROM WIN32_COMPUTERSYSTEM'",
             "powershell"
