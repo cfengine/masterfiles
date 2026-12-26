@@ -999,7 +999,11 @@ bundle common inventory_control
     # typically this is a very fast binary.
     "disable_inventory_dmidecode" expression => "disable_inventory";
     "disable_inventory_dmidecode" expression => "have_proc_device_tree";
-    "disable_inventory_dmidecode" not => fileexists($(dmidecoder));
+
+    # Windows inventories DMI with PowerShell, not dmidecode.
+    "disable_inventory_dmidecode"
+      not => fileexists($(dmidecoder)),
+      unless => "windows";
 
     # by default disable the LLDP inventory if the general inventory
     # is disabled or the binary does not exist.  Note that typically
